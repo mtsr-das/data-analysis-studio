@@ -50,29 +50,35 @@ class StudioDatabase:
                     cleaning_steps_json TEXT DEFAULT '[]',
                     overrides_json TEXT DEFAULT '{}',
                     analyses_json TEXT DEFAULT '[]',
-                    reports_json TEXT DEFAULT '[]'
+                    reports_json TEXT DEFAULT '[]',
+                    owner TEXT
                 );
             """)
             # Lightweight migration for existing v2.0 databases
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
             if "selected_sheet" not in cols:
                 conn.execute("ALTER TABLE projects ADD COLUMN selected_sheet TEXT")
+            if "owner" not in cols:
+                conn.execute("ALTER TABLE projects ADD COLUMN owner TEXT")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_projects_owner ON projects(owner)")
 
-    def create_project(self, name: str, description: str = "") -> Dict[str, Any]:
+    def create_project(self, name: str, description: str = "", owner: Optional[str] = None) -> Dict[str, Any]:
         pid = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO projects (id, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                (pid, name.strip(), description.strip(), now, now),
+                "INSERT INTO projects (id, name, description, created_at, updated_at, owner) VALUES (?, ?, ?, ?, ?, ?)",
+                (pid, name.strip(), description.strip(), now, now, owner),
             )
-        return self.get_project(pid)
+        return self.get_project(pid, owner=owner)
 
-    def list_projects(self) -> List[Dict[str, Any]]:
+    def list_projects(self, owner: Optional[str] = None) -> List[Dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT id, name, description, created_at, updated_at, raw_filename, selected_sheet, "
-                "cleaning_steps_json, analyses_json, reports_json FROM projects ORDER BY updated_at DESC"
+                "cleaning_steps_json, analyses_json, reports_json FROM projects "
+                "WHERE (owner = ? OR (owner IS NULL AND ? IS NULL)) ORDER BY updated_at DESC",
+                (owner, owner),
             ).fetchall()
         out = []
         for r in rows:
@@ -86,9 +92,12 @@ class StudioDatabase:
             })
         return out
 
-    def get_project(self, pid: str) -> Optional[Dict[str, Any]]:
+    def get_project(self, pid: str, owner: Optional[str] = None) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
-            r = conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
+            r = conn.execute(
+                "SELECT * FROM projects WHERE id = ? AND (owner = ? OR (owner IS NULL AND ? IS NULL))",
+                (pid, owner, owner),
+            ).fetchone()
         if not r:
             return None
         return {
@@ -145,21 +154,21 @@ class StudioDatabase:
             if cur.rowcount == 0:
                 raise KeyError(f"Project {pid} not found")
 
-    def duplicate_project(self, pid: str, new_name: Optional[str] = None) -> Dict[str, Any]:
-        orig = self.get_project(pid)
+    def duplicate_project(self, pid: str, new_name: Optional[str] = None, owner: Optional[str] = None) -> Dict[str, Any]:
+        orig = self.get_project(pid, owner=owner)
         if not orig:
             raise KeyError(f"Project {pid} not found")
         new_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
             conn.execute(
-                """INSERT INTO projects (id, name, description, created_at, updated_at, raw_filename, selected_sheet, raw_csv, cleaning_steps_json, overrides_json, analyses_json, reports_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO projects (id, name, description, created_at, updated_at, raw_filename, selected_sheet, raw_csv, cleaning_steps_json, overrides_json, analyses_json, reports_json, owner)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (new_id, new_name or f"{orig['name']} (Copy)", orig["description"], now, now,
                  orig["raw_filename"], orig["selected_sheet"], orig["raw_csv"], json.dumps(orig["cleaning_steps"]),
-                 json.dumps(orig["overrides"]), json.dumps(orig["analyses"]), "[]"),
+                 json.dumps(orig["overrides"]), json.dumps(orig["analyses"]), "[]", owner),
             )
-        return self.get_project(new_id)
+        return self.get_project(new_id, owner=owner)
 
     def update_overrides(self, pid: str, overrides: Dict[str, str]) -> None:
         now = datetime.now(timezone.utc).isoformat()
@@ -199,7 +208,10 @@ class StudioDatabase:
                 (json.dumps(analyses), now, pid),
             )
 
-    def delete_project(self, pid: str) -> bool:
+    def delete_project(self, pid: str, owner: Optional[str] = None) -> bool:
         with self._connect() as conn:
-            cur = conn.execute("DELETE FROM projects WHERE id = ?", (pid,))
+            cur = conn.execute(
+                "DELETE FROM projects WHERE id = ? AND (owner = ? OR (owner IS NULL AND ? IS NULL))",
+                (pid, owner, owner),
+            )
             return cur.rowcount > 0

@@ -1,5 +1,5 @@
 """
-Data Analysis Studio v2.2 - Statistical Engine
+Data Analysis Studio v2.3 - Statistical Engine
 ==============================================
 One consistent, dataframe-oriented statistical API used by the FastAPI routes,
 the React frontend, the Python/R code generator and the test suite.
@@ -49,7 +49,7 @@ except Exception:  # pragma: no cover - only on a broken install
     _PHReg = None
     _HAS_STATSMODELS = False
 
-ENGINE_VERSION = "2.2.0"
+ENGINE_VERSION = "2.3.0"
 
 SURVIVAL_METHOD_NOTE = (
     "Kaplan-Meier is an unadjusted, non-parametric estimate of the survival "

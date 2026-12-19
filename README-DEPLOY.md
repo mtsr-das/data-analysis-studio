@@ -15,7 +15,7 @@ React frontend from the same service, so one Render web service is enough.
 | `backend/main.py` (last 9 lines) | Mounts `frontend/dist` with `StaticFiles` when the folder exists. No API route or behaviour changed. |
 | `frontend/src/App.jsx` | Off-canvas sidebar below `md` with a top bar and overlay; fixed 256px column from `md` up, as before. Statistics untouched. |
 
-`/api/health` already existed (`{"status":"ok","version":"2.2.0",...}`), so no health endpoint was added.
+`/api/health` already existed (`{"status":"ok","version":"2.3.0",...}`), so no health endpoint was added.
 
 ## Run it locally the way Render does
 

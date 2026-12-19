@@ -1,7 +1,14 @@
 import React from "react";
 
+function toNumber(v) {
+  if (v === null || v === undefined || v === "") return NaN;
+  return Number(String(v).replace(/,/g, ""));
+}
+
 export function HistogramChart({ rows, column, bins = 14 }) {
-  const vals = rows.map((r) => Number(r[column])).filter((v) => Number.isFinite(v));
+  const all = rows.map((r) => r[column]).filter((v) => v !== null && v !== undefined && String(v).trim() !== "");
+  const vals = all.map(toNumber).filter((v) => Number.isFinite(v));
+  const skipped = all.length - vals.length;
   if (vals.length === 0) return <p className="text-sm text-slate-400">No numeric values for {column}.</p>;
   const min = Math.min(...vals), max = Math.max(...vals);
   const span = max - min || 1;
@@ -16,6 +23,7 @@ export function HistogramChart({ rows, column, bins = 14 }) {
   const innerW = W - padL - padR, innerH = H - padT - padB;
   const barW = innerW / bins;
   return (
+    <div>
     <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto">
       <line x1={padL} y1={padT + innerH} x2={W - padR} y2={padT + innerH} stroke="#cbd5e1" />
       <line x1={padL} y1={padT} x2={padL} y2={padT + innerH} stroke="#cbd5e1" />
@@ -37,10 +45,17 @@ export function HistogramChart({ rows, column, bins = 14 }) {
       <text x={padL - 6} y={padT + 8} textAnchor="end" fontSize={10} fill="#64748b">{maxC}</text>
       <text x={padL - 6} y={padT + innerH} textAnchor="end" fontSize={10} fill="#64748b">0</text>
     </svg>
+    {skipped > 0 && (
+      <p className="text-[11px] text-amber-700 mt-1">
+        {skipped} of {all.length} filled cells in this column are text, not numbers, and are not in the chart.
+      </p>
+    )}
+    </div>
   );
 }
 
 export function BarCountChart({ rows, column, maxBars = 12 }) {
+  const allLabels = new Set(rows.map((r) => (r[column] === null || r[column] === undefined || r[column] === "" ? "(Missing)" : String(r[column]))));
   const counts = {};
   rows.forEach((r) => {
     const k = r[column] === null || r[column] === undefined || r[column] === "" ? "(Missing)" : String(r[column]);
@@ -51,6 +66,11 @@ export function BarCountChart({ rows, column, maxBars = 12 }) {
   const maxC = Math.max(...items.map((x) => x[1]), 1);
   return (
     <div className="space-y-2">
+      {allLabels.size > items.length && (
+        <p className="text-[11px] text-amber-700">
+          Showing the {items.length} most common of {allLabels.size} distinct values. The rest are not in this chart.
+        </p>
+      )}
       {items.map(([label, c]) => (
         <div key={label} className="flex items-center gap-3 text-xs">
           <div className="w-32 truncate text-right text-slate-600 font-medium" title={label}>{label}</div>

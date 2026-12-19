@@ -1,5 +1,5 @@
 """
-Data Analysis Studio v2.2 - Reproducible Python / R code generation
+Data Analysis Studio v2.3 - Reproducible Python / R code generation
 ===================================================================
 The generator emits runnable, self-contained analysis scripts that reproduce
 exactly what the application computed, using the same statistical procedures as
@@ -37,9 +37,9 @@ PYTHON_KINDS = {
 }
 R_KINDS = PYTHON_KINDS
 
-CODEGEN_VERSION = "2.2.0"
+CODEGEN_VERSION = "2.3.0"
 
-PY_HEADER = '''# Data Analysis Studio v2.2 - generated analysis script
+PY_HEADER = '''# Data Analysis Studio v2.3 - generated analysis script
 # Generated: {generated}
 # Dataset:   {dataset}
 # Cleaning steps: {n_steps}   Analyses: {n_analyses}
@@ -265,6 +265,13 @@ def _clean_code(steps: Sequence[Dict[str, Any]], language: str = "python") -> st
                 case = params.get("case", "title")
                 method = {"title": "str.title()", "lower": "str.lower()", "upper": "str.upper()"}.get(case, "str.title()")
                 lines.append("_m = df[%r].notna()\ndf.loc[_m, %r] = df.loc[_m, %r].astype(str).str.strip().%s" % (col, col, col, method))
+            elif op == "standardize_labels":
+                mapping = params.get("mapping") or {}
+                if mapping:
+                    lines.append(
+                        "_mapping = %r\n_m = df[%r].notna()\ndf.loc[_m, %r] = df.loc[_m, %r].astype(str).map(lambda v: _mapping.get(v, v))"
+                        % (mapping, col, col, col)
+                    )
             elif op == "replace_value":
                 new_value = params.get("new_value")
                 if new_value == "__NAN__":
@@ -346,6 +353,11 @@ def _clean_code(steps: Sequence[Dict[str, Any]], language: str = "python") -> st
             elif op == "standardize_case":
                 fn = {"title": "tools::toTitleCase", "lower": "tolower", "upper": "toupper"}.get(params.get("case", "title"), "tools::toTitleCase")
                 lines.append('df[["%s"]] <- %s(trimws(as.character(df[["%s"]])))' % (col, fn, col))
+            elif op == "standardize_labels":
+                mapping = params.get("mapping") or {}
+                if mapping:
+                    pairs = ", ".join('%r = %r' % (k, v) for k, v in mapping.items())
+                    lines.append('_map <- c(%s)\n_hit <- df[["%s"]] %%in%% names(_map)\ndf[["%s"]][_hit] <- unname(_map[df[["%s"]][_hit]])' % (pairs, col, col, col))
             elif op == "replace_value":
                 lines.append('df[["%s"]][df[["%s"]] == %r] <- %r' % (col, col, params.get("old_value"), params.get("new_value")))
             elif op == "impute":
@@ -751,7 +763,7 @@ def _generate_python_single(kind: str, dataset_name: str, columns: Sequence[str]
     """Single-analysis snippet (legacy form). Real analysis code, no placeholders."""
     cols = list(columns or [])
     head = (
-        "# Data Analysis Studio v2.2 - single-analysis script (" + kind + ")\n"
+        "# Data Analysis Studio v2.3 - single-analysis script (" + kind + ")\n"
         "# Dataset: " + dataset_name + "\n"
         "import math\n"
         "import numpy as np\n"
@@ -1006,7 +1018,7 @@ def generate_r_script(dataset_name: str, steps: Any = None, analyses: Any = None
         event_col = sheet_name if isinstance(sheet_name, str) and sheet_name else "event"
         covars = list(covars) if covars else ["age"]
         header = (
-            "# Data Analysis Studio v2.2 - single-analysis R script (%s)\n"
+            "# Data Analysis Studio v2.3 - single-analysis R script (%s)\n"
             "library(survival)\n"
             "df <- read.csv(%s, stringsAsFactors = FALSE)\n" % (kind, _r_quote(dataset_file))
         )
@@ -1031,13 +1043,13 @@ def generate_r_script(dataset_name: str, steps: Any = None, analyses: Any = None
     steps = list(steps or [])
     analyses = list(analyses or [])
     out = [
-        "# Data Analysis Studio v2.2 - generated R script",
+        "# Data Analysis Studio v2.3 - generated R script",
         "# Generated: %s" % datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "# Dataset: %s" % dataset_name,
         "# Cleaning steps: %d   Analyses: %d" % (len(steps), len(analyses)),
         "# Requires: survival (bundled with R); run with  Rscript analysis.R",
         "library(survival)",
-        'cat(sprintf("Data Analysis Studio v2.2 - %d cleaning step(s), %d analysis/analyses\\n", %d, %d))'
+        'cat(sprintf("Data Analysis Studio v2.3 - %d cleaning step(s), %d analysis/analyses\\n", %d, %d))'
         % (len(steps), len(analyses), len(steps), len(analyses)),
         "df <- read.csv(%s, stringsAsFactors = FALSE)" % _r_quote(dataset_name),
         'cat(sprintf("Rows loaded: %d\\n", nrow(df)))',

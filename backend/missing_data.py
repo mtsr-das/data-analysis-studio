@@ -197,21 +197,80 @@ def analyze_missing_data(df: pd.DataFrame) -> Dict[str, Any]:
 
 
 def mice_impute(df: pd.DataFrame, columns: Optional[List[str]] = None, random_state: int = 42, max_iter: int = 10) -> pd.DataFrame:
-    """Perform single-draw chained-equations imputation (sklearn IterativeImputer, m=1) on numeric columns.
+    """Single-draw chained-equations imputation (sklearn IterativeImputer, m=1) on numeric columns.
     Note: Single-draw imputation (m=1) does NOT pool variance across m>=5 datasets via Rubin's rules."""
+    return mice_impute_detailed(df, columns=columns, random_state=random_state, max_iter=max_iter)["data"]
+
+
+def mice_impute_detailed(
+    df: pd.DataFrame,
+    columns: Optional[List[str]] = None,
+    random_state: int = 42,
+    max_iter: int = 10,
+) -> Dict[str, Any]:
+    """
+    Impute what can be imputed, skip what cannot, and say which is which.
+
+    * a column with no observed value at all is skipped (there is nothing to learn from);
+    * numeric columns with some observations are imputed with IterativeImputer;
+    * non-numeric columns with some observations are filled with their most common value.
+    """
     from sklearn.experimental import enable_iterative_imputer  # noqa: F401
     from sklearn.impute import IterativeImputer
 
     out = df.copy(deep=True)
-    target_cols = columns or [c for c in out.columns if pd.api.types.is_numeric_dtype(out[c]) and out[c].isna().any()]
-    num_cols = [c for c in out.columns if pd.api.types.is_numeric_dtype(out[c])]
-    use_cols = sorted(set(num_cols) | set(c for c in target_cols if pd.api.types.is_numeric_dtype(out[c])))
-    if len(use_cols) < 2:
-        raise ValueError("Iterative imputation requires at least 2 numeric columns.")
+    candidate_cols = columns or list(out.columns)
+    all_empty = [c for c in candidate_cols if c in out.columns and out[c].notna().sum() == 0]
+    target_cols = [
+        c for c in candidate_cols
+        if c in out.columns and out[c].isna().any() and out[c].notna().sum() > 0
+    ]
+    if not target_cols:
+        raise ValueError(
+            "Nothing to impute: no column has both missing and observed values."
+            + (" Skipped entirely empty columns: " + ", ".join(all_empty) + "." if all_empty else "")
+        )
 
-    imputer = IterativeImputer(random_state=random_state, max_iter=max_iter, sample_posterior=True)
-    imputed_vals = imputer.fit_transform(out[use_cols].values)
-    for idx, col in enumerate(use_cols):
-        if col in target_cols:
-            out[col] = np.where(out[col].isna(), np.round(imputed_vals[:, idx], 4), out[col])
-    return out
+    numeric_targets = [c for c in target_cols if pd.api.types.is_numeric_dtype(out[c])]
+    categorical_targets = [c for c in target_cols if not pd.api.types.is_numeric_dtype(out[c])]
+    numeric_pool = [
+        c for c in out.columns
+        if pd.api.types.is_numeric_dtype(out[c]) and out[c].notna().sum() > 0
+    ]
+
+    imputed_by_column: Dict[str, int] = {}
+    skipped: List[Dict[str, str]] = [
+        {"column": c, "reason": "column is completely empty - nothing to learn from"} for c in all_empty
+    ]
+
+    if len(numeric_targets) and len(numeric_pool) >= 2:
+        imputer = IterativeImputer(random_state=random_state, max_iter=max_iter, sample_posterior=True)
+        imputed_vals = imputer.fit_transform(out[numeric_pool].values)
+        for idx, col in enumerate(numeric_pool):
+            if col in numeric_targets:
+                n_missing = int(out[col].isna().sum())
+                out[col] = np.where(out[col].isna(), np.round(imputed_vals[:, idx], 4), out[col])
+                imputed_by_column[col] = n_missing
+    elif numeric_targets:
+        for col in numeric_targets:
+            n_missing = int(out[col].isna().sum())
+            out[col] = out[col].fillna(float(pd.to_numeric(out[col], errors="coerce").median()))
+            imputed_by_column[col] = n_missing
+            skipped.append({"column": col, "reason": "only one usable numeric column - filled with its median instead of MICE"})
+
+    for col in categorical_targets:
+        modes = out[col].mode(dropna=True)
+        if len(modes) == 0:
+            skipped.append({"column": col, "reason": "no observed value to copy"})
+            continue
+        n_missing = int(out[col].isna().sum())
+        out[col] = out[col].fillna(modes.iloc[0])
+        imputed_by_column[col] = n_missing
+
+    return {
+        "data": out,
+        "imputed_by_column": imputed_by_column,
+        "skipped_columns": skipped,
+        "cells_imputed": int(sum(imputed_by_column.values())),
+        "method": "MICE (IterativeImputer, single draw) for numeric columns; most frequent value for text columns",
+    }

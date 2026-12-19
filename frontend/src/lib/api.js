@@ -1,5 +1,5 @@
 /**
- * Data Analysis Studio v2.0 — FastAPI Backend Client
+ * Data Analysis Studio v2.3 - FastAPI Backend Client
  * Automatically resolves base URL from VITE_API_URL or Vite /api proxy.
  */
 const BASE = (import.meta.env?.VITE_API_URL || "").replace(/\/$/, "");
@@ -63,6 +63,15 @@ export const api = {
     fd.append("file", file);
     if (sheetName) fd.append("sheet_name", sheetName);
     const r = await req(`/api/projects/${id}/import`, { method: "POST", body: fd });
+    return r.json();
+  },
+  async getRows(id, limit = 5000) {
+    const r = await req(`/api/projects/${id}/rows?limit=${limit}`);
+    return r.json();
+  },
+  async getLabelSuggestions(id, column = null) {
+    const q = column ? `?column=${encodeURIComponent(column)}` : "";
+    const r = await req(`/api/projects/${id}/standardize/suggestions${q}`);
     return r.json();
   },
   async getOverview(id) {

@@ -15,62 +15,232 @@ import urllib.request
 from typing import Any, Dict, List
 
 
+def _fmt_money(x: float) -> str:
+    try:
+        return "{:,.0f}".format(float(x))
+    except (TypeError, ValueError):
+        return str(x)
+
+
+_STOPWORDS = {
+    "data", "which", "what", "many", "much", "file", "column", "table", "total",
+    "value", "values", "the", "and", "for", "with", "from", "that", "this", "have",
+    "most", "many", "there", "any", "all", "does", "how", "why", "when", "where",
+}
+
+
+def _column_mentioned(question: str, columns: List[str]) -> Optional[str]:
+    """Find the column a question is about: exact name first, then shared words."""
+    q = question.lower()
+    best = None
+    for col in columns:
+        cl = col.lower().strip()
+        if cl and cl in q:
+            if best is None or len(cl) > len(best):
+                best = col
+    if best:
+        return best
+    words = [w for w in q.replace("?", " ").replace(",", " ").split() if len(w) >= 4 and w not in _STOPWORDS]
+    for col in columns:
+        col_words = [w for w in col.lower().replace("_", " ").split() if len(w) >= 4]
+        if any(w in words for w in col_words):
+            if best is None or len(col) < len(best):
+                best = col
+    return best
+
+
+def _numeric_stats(df: Any, column: str) -> Optional[Dict[str, Any]]:
+    import pandas as pd
+    if df is None or column not in getattr(df, "columns", []):
+        return None
+    num = pd.to_numeric(df[column].astype(str).str.replace(",", "", regex=False), errors="coerce")
+    vals = num.dropna()
+    if len(vals) == 0:
+        return None
+    return {
+        "column": column,
+        "n": int(len(vals)),
+        "n_cells": int(df[column].notna().sum()),
+        "sum": float(vals.sum()),
+        "mean": float(vals.mean()),
+        "median": float(vals.median()),
+        "min": float(vals.min()),
+        "max": float(vals.max()),
+        "q1": float(vals.quantile(0.25)),
+        "q3": float(vals.quantile(0.75)),
+    }
+
+
 def local_deterministic_interpret(
     question: str,
     profile: Dict[str, Any],
     quality: Dict[str, Any],
     missing_report: Dict[str, Any],
     completed_analyses: List[Dict[str, Any]],
+    df: Any = None,
+    dominance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Offline rule-based analytical assistant citing ONLY computed metrics (zero hallucinations)."""
-    q = question.lower()
-    bullets: List[str] = []
+    """
+    Offline, deterministic question answering over the computed results.
 
-    if any(k in q for k in ["missing", "mcar", "mar", "mnar", "null"]):
-        top_miss = [v for v in missing_report.get("variables", []) if v["missing"] > 0][:5]
-        bullets.append(
-            f"Overall missingness is {missing_report.get('overall_missing_pct', 0)}% "
-            f"({missing_report.get('total_missing_cells', 0)} cells; complete cases: "
-            f"{missing_report.get('complete_cases', 0)}/{missing_report.get('n_rows', 0)})."
+    It answers the question it was asked when the computed results contain the
+    answer, and says plainly when they do not. It never invents a number.
+    """
+    q = (question or "").lower()
+    columns = [c.get("name", "") for c in profile.get("columns", [])]
+    named = _column_mentioned(question, columns)
+    dominance = dominance or {"findings": []}
+    findings: List[str] = []
+    intents: List[str] = []
+
+    wants_missing = any(k in q for k in ["missing", "null", "blank", "empty", "mcar", "imput"])
+    wants_quality = any(k in q for k in ["quality", "clean", "dirty", "issue", "problem", "error", "score"])
+    wants_outlier = any(k in q for k in ["outlier", "dominant", "dominat", "distort", "skew", "spike", "unusual", "implausible", "biggest", "largest", "highest"])
+    wants_total = any(k in q for k in ["total", "sum", "how much", "combined", "overall value"])
+    wants_dist = any(k in q for k in ["distribut", "spread", "median", "mean", "average", "range", "variab"])
+    wants_tests = any(k in q for k in ["p-value", "p value", "significan", "result", "test", "regression", "correlation", "confidence"])
+    wants_top = any(k in q for k in ["most", "top", "common", "frequent", "biggest", "largest", "highest number", "which "])
+    dominant_columns = [f["column"].lower() for f in dominance["findings"]]
+
+    if wants_outlier or (wants_total and named and named.lower() in dominant_columns):
+        intents.append("outliers")
+        if dominance["findings"]:
+            for f in dominance["findings"]:
+                findings.append(f["message"])
+                findings.append(
+                    "Without that one value the column totals %s instead of %s."
+                    % (_fmt_money(f["total_without"]), _fmt_money(f["total"]))
+                )
+        else:
+            findings.append(
+                "No single value dominates a magnitude column in this dataset: the largest value is below "
+                "25% of its column total or below 20x the median of the rest."
+            )
+        if named:
+            st = _numeric_stats(df, named)
+            if st:
+                findings.append(
+                    "For '%s': %d numeric values, total %s, median %s, largest %s, smallest %s."
+                    % (named, st["n"], _fmt_money(st["sum"]), _fmt_money(st["median"]), _fmt_money(st["max"]), _fmt_money(st["min"]))
+                )
+        findings.append("A dominant value is a reason to check the source record, not proof that it is wrong.")
+
+    if wants_missing:
+        intents.append("missing")
+        vars_missing = [v for v in missing_report.get("variables", []) if v.get("missing", 0) > 0]
+        findings.append(
+            "Missing cells: %s of %s (%.2f%%), across %d column(s)."
+            % (
+                missing_report.get("total_missing_cells", 0),
+                int(profile.get("n_rows", 0)) * int(profile.get("n_cols", 0)),
+                missing_report.get("overall_missing_pct", 0.0),
+                len(vars_missing),
+            )
         )
-        if top_miss:
-            bullets.append("Highest missing variables: " + ", ".join(f"{v['column']} ({v['missing_pct']}%)" for v in top_miss) + ".")
+        for v in sorted(vars_missing, key=lambda v: -v["missing"])[:5]:
+            findings.append("  - %s: %s missing (%.1f%%)." % (v["column"], v["missing"], v["missing_pct"]))
         mcar = missing_report.get("littles_mcar", {})
         if mcar.get("performed"):
-            bullets.append(f"Little's MCAR test: chi2={mcar['chi_square']}, df={mcar['df']}, p={mcar['p_value']}.")
-        bullets.append("Limitation: Failure to reject MCAR does not prove MCAR, and MAR vs MNAR cannot be separated by statistical testing alone.")
-    if any(k in q for k in ["quality", "clean", "duplicate", "error", "issue"]):
-        bullets.append(f"Data Quality Score: {quality.get('score', 'N/A')}/100 ({quality.get('grade', '')}).")
-        bullets.append(f"Detected issues: {quality.get('issues_count', 0)}.")
-        for iss in quality.get("issues", [])[:4]:
-            bullets.append(f"- [{iss['severity']}] {iss['issue_type']} in '{iss['column']}' ({iss['affected_count']} affected).")
-    if any(k in q for k in ["p-value", "confidence interval", "ci", "interpret", "result", "regression", "finding", "cox", "hazard"]):
+            findings.append("Little's MCAR test: chi2 = %s, df = %s, p = %s." % (mcar["chi_square"], mcar["df"], mcar["p_value"]))
+        elif mcar.get("reason"):
+            findings.append("Little's MCAR test was not run: %s" % mcar["reason"])
+        findings.append("A column that is completely empty cannot be imputed; it should be dropped or re-collected.")
+
+    if wants_quality:
+        intents.append("quality")
+        b = quality.get("formula_breakdown", {})
+        findings.append("Quality Score: %s/100 (%s) from %s finding(s)." % (quality.get("score"), quality.get("grade"), quality.get("issues_count")))
+        if b:
+            findings.append(
+                "Penalties: completeness %s, uniqueness %s, validity %s, consistency %s, structure %s."
+                % (b.get("completeness_penalty"), b.get("uniqueness_penalty"), b.get("validity_penalty"), b.get("consistency_penalty"), b.get("structural_penalty"))
+            )
+        order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+        for iss in sorted(quality.get("issues", []), key=lambda i: order.get(i["severity"], 3))[:6]:
+            findings.append("  - [%s] %s in '%s' (%s affected)." % (iss["severity"], iss["issue_type"], iss["column"], iss["affected_count"]))
+
+    if named and wants_top and not wants_dist and not wants_outlier:
+        import pandas as pd
+        from .labels import near_duplicate_groups, canonical_label
+        if df is not None and named in df.columns:
+            series = df[named].dropna().astype(str).str.strip()
+            counts = series.value_counts()
+            if len(counts):
+                intents.append("category_counts")
+                findings.append(
+                    "'%s' has %d distinct values. Most frequent: %s."
+                    % (named, len(counts), ", ".join("%s (%d)" % (k, v) for k, v in counts.head(5).items()))
+                )
+                merged: Dict[str, int] = {}
+                for label, count in counts.items():
+                    key = canonical_label(label, named)
+                    merged[key] = merged.get(key, 0) + int(count)
+                findings.append(
+                    "Counted with spelling variants and synonyms merged: %s."
+                    % ", ".join("%s (%d)" % (k, v) for k, v in sorted(merged.items(), key=lambda kv: -kv[1])[:5])
+                )
+                groups = near_duplicate_groups(df[named], named)
+                if groups:
+                    findings.append(
+                        "%d group(s) of labels are the same thing spelled differently; merging them changes these counts "
+                        "(Clean Pipeline -> Standardize Labels shows the proposal)." % len(groups)
+                    )
+                findings.append("These are counts of rows, not amounts of money.")
+
+    if named and (wants_dist or wants_total) and not wants_outlier:
+        st = _numeric_stats(df, named)
+        if st:
+            intents.append("column_stats")
+            findings.append(
+                "'%s': %d numeric values (of %d non-empty cells). Total %s, mean %s, median %s, range %s to %s."
+                % (named, st["n"], st["n_cells"], _fmt_money(st["sum"]), _fmt_money(st["mean"]), _fmt_money(st["median"]), _fmt_money(st["min"]), _fmt_money(st["max"]))
+            )
+            if st["mean"] > 0 and st["median"] > 0 and st["mean"] / st["median"] >= 3:
+                findings.append(
+                    "The mean is %.1fx the median, which means a few very large values pull the average up; quote the median for a typical value."
+                    % (st["mean"] / st["median"])
+                )
+            if st["n"] < st["n_cells"]:
+                findings.append(
+                    "%d non-empty cell(s) in this column are text, not numbers, and are left out of every figure above."
+                    % (st["n_cells"] - st["n"])
+                )
+        elif df is not None and named in getattr(df, "columns", []):
+            counts = df[named].astype(str).value_counts().head(5)
+            intents.append("category_counts")
+            findings.append("'%s' is not numeric. Most common values: %s." % (named, ", ".join("%s (%d)" % (k, v) for k, v in counts.items())))
+
+    if wants_tests:
+        intents.append("tests")
         if not completed_analyses:
-            bullets.append("No inferential analyses have been executed yet. Run a test or regression first so I can cite exact computed values.")
+            findings.append("No statistical test has been run in this project yet, so there is no result to interpret. Run one in Statistical Tests first.")
         else:
             for a in completed_analyses[-4:]:
-                name = a.get("test_name", "Test")
                 p = next((a.get(k) for k in ("p_value", "f_p_value", "llr_p_value") if a.get(k) is not None), None)
-                eff = next(
-                    (a.get(k) for k in ("cohens_d", "rank_biserial_r", "eta_squared", "r", "r_squared", "auc", "concordance_index") if a.get(k) is not None),
-                    None,
-                )
-                bullets.append(f"{name}: p = {p}, key magnitude/metric = {eff}.")
-            bullets.append("Reminder: A p-value measures compatibility of observed data with H0 assuming model assumptions hold — not the probability H0 is true, nor clinical significance.")
-    if not bullets:
-        bullets.append(profile.get("summary_text", "Dataset loaded."))
-        bullets.append(f"Quality score: {quality.get('score', 'N/A')}/100. Completed analyses: {len(completed_analyses)}.")
-        if missing_report.get("total_missing_cells", 0) > 0:
-            bullets.append(f"Next step: Review {missing_report['total_missing_cells']} missing cells in Missing Data module before modeling.")
-        else:
-            bullets.append("Next step: Use the Statistical Test Recommendation Engine to align study design with hypothesis tests.")
+                findings.append("%s: p = %s." % (a.get("test_name", "Test"), p if p is not None else "not applicable"))
+            findings.append("A p-value describes how compatible the data are with the null hypothesis; it is not the probability that the null is true.")
+
+    intent = intents[0] if intents else "unsupported"
+    if not intents:
+        findings = [
+            "I can't answer that from the computed results.",
+            "This offline mode answers questions about: missing values, data quality and its score, outlier or dominant values, "
+            "the statistics of a named column (mean, median, range, total), the most common values of a category column, "
+            "and the tests you have already run.",
+            "No language model was called, and I will not guess an answer that is not in the computed numbers.",
+        ]
+        if columns:
+            findings.append("Columns I can talk about: " + ", ".join(columns[:12]) + ("..." if len(columns) > 12 else ""))
 
     return {
         "mode": "offline_deterministic",
+        "intent": intent,
+        "intents": intents,
         "computed_facts_only": True,
         "external_data_sent": False,
-        "answer": "\n".join(bullets),
-        "disclaimer": "Generated locally from computed statistics only (zero external API call, zero fabricated numbers).",
+        "answered": intent != "unsupported",
+        "answer": "\n".join(findings),
+        "disclaimer": "Built only from values computed in this session; no external call, no generated numbers.",
     }
 
 

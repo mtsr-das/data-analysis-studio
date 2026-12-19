@@ -45,11 +45,81 @@ const TEST_OPTIONS = [
   { value: "roc", label: "ROC / AUC Analysis [Backend]" },
   { value: "kaplan_meier", label: "Kaplan-Meier Survival + Log-Rank [Backend]" },
   { value: "cox_ph", label: "Cox Proportional Hazards (adjusted HR) [Backend]" },
+  { value: "outliers", label: "Outliers (IQR / Z-score / Modified Z) [Backend]" },
 ];
+
+const missingCells = (p) => (p ? p.total_missing ?? p.total_missing_cells ?? 0 : 0);
+const missingPct = (p) => (p ? p.overall_missing_pct ?? p.missing_pct ?? 0 : 0);
+
+const VARIABLE_TYPE_LABELS = {
+  continuous: "numeric (continuous)",
+  discrete: "numeric (discrete)",
+  binary: "binary",
+  nominal: "category",
+  ordinal: "ordered category",
+  datetime: "date",
+  identifier: "identifier",
+  text: "free text",
+  empty: "empty column",
+  invalid_numeric: "numeric with bad values",
+};
 
 function fmtNum(value, digits = 4) {
   if (value === null || value === undefined || Number.isNaN(value)) return "NA";
   return typeof value === "number" ? value.toFixed(digits) : String(value);
+}
+
+function NumericSummary({ rows, column }) {
+  const all = rows
+    .map((r) => r[column])
+    .filter((v) => v !== null && v !== undefined && String(v).trim() !== "");
+  const vals = all
+    .map((v) => Number(String(v).replace(/,/g, "")))
+    .filter((v) => Number.isFinite(v))
+    .sort((a, b) => a - b);
+  if (!vals.length) return null;
+  const n = vals.length;
+  const sum = vals.reduce((a, b) => a + b, 0);
+  const mean = sum / n;
+  const median = n % 2 ? vals[(n - 1) / 2] : (vals[n / 2 - 1] + vals[n / 2]) / 2;
+  const quant = (p) => {
+    const i = (n - 1) * p;
+    const lo = Math.floor(i), hi = Math.ceil(i);
+    return vals[lo] + (vals[hi] - vals[lo]) * (i - lo);
+  };
+  const fmt = (x) => x.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  const cards = [
+    ["Filled cells", all.length],
+    ["Numbers used", n],
+    ["Total", fmt(sum)],
+    ["Mean", fmt(mean)],
+    ["Median", fmt(median)],
+    ["Smallest", fmt(vals[0])],
+    ["Largest", fmt(vals[n - 1])],
+    ["Middle 50%", `${fmt(quant(0.25))} to ${fmt(quant(0.75))}`],
+  ];
+  return (
+    <div className="mt-3 space-y-2">
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">
+        {cards.map(([k, v]) => (
+          <div key={k} className="bg-slate-50 border border-slate-200 rounded p-2">
+            <div className="text-slate-500">{k}</div>
+            <div className="font-mono font-semibold text-slate-900 break-words">{v}</div>
+          </div>
+        ))}
+      </div>
+      {all.length > n && (
+        <p className="text-[11px] text-amber-700">
+          {all.length - n} filled cell(s) here are text, not numbers, so they are left out of every figure above.
+        </p>
+      )}
+      {median > 0 && mean > median * 3 && (
+        <p className="text-[11px] text-amber-700">
+          The mean is more than three times the median: a few very large values pull the average up. Quote the median for a typical value.
+        </p>
+      )}
+    </div>
+  );
 }
 
 function CoxResultTable({ result }) {
@@ -126,7 +196,7 @@ function rowsToCsv(rows) {
 
 function buildClientPythonCode(filename, steps, analyses) {
   const lines = [
-    "# Data Analysis Studio v2.0 — Offline Generated Python Script",
+    "# Data Analysis Studio v2.3 - Offline Generated Python Script",
     "import pandas as pd, numpy as np",
     "from scipy import stats",
     `df = pd.read_csv(${JSON.stringify(filename || "dataset.csv")})`,
@@ -210,6 +280,10 @@ export default function App() {
   // MICE preview
   const [miceResult, setMiceResult] = useState(null);
 
+  // Label standardisation proposals
+  const [labelReport, setLabelReport] = useState(null);
+  const [labelAccepted, setLabelAccepted] = useState([]);
+
   const notify = (text, type = "info") => {
     setStatusMsg({ type, text });
     if (type !== "error") setTimeout(() => setStatusMsg((m) => (m.text === text ? { type: "", text: "" } : m)), 4500);
@@ -239,14 +313,36 @@ export default function App() {
 
   const profile = backendOnline && backendOverview ? backendOverview.profile : localProfile;
   const quality = backendOnline && backendOverview ? backendOverview.quality : localQuality;
-  const numericCols = useMemo(
-    () => (profile?.columns || []).filter((c) => c.type === "numeric" || c.type === "binary").map((c) => c.name),
-    [profile]
-  );
+  const numericCols = useMemo(() => {
+    const info = profile?.columns || [];
+    const declared = info
+      .filter((c) => ["continuous", "discrete", "binary"].includes(c.variable_type || c.type))
+      .map((c) => c.name);
+    // A column stored as text that is mostly numbers (an amount with a few
+    // "undisclosed" cells, say) is still a number column for charts and tests.
+    const numericLike = info
+      .filter((c) => !declared.includes(c.name) && !["datetime", "identifier"].includes(c.variable_type))
+      .filter((c) => {
+        const vals = workingRows
+          .map((r) => r[c.name])
+          .filter((v) => v !== null && v !== undefined && String(v).trim() !== "");
+        if (vals.length < 3) return false;
+        const ok = vals.filter((v) => Number.isFinite(Number(String(v).replace(/,/g, "")))).length;
+        return ok / vals.length >= 0.5;
+      })
+      .map((c) => c.name);
+    return [...new Set([...declared, ...numericLike])];
+  }, [profile, workingRows]);
 
   useEffect(() => {
     if (cols.length && !cleanCol) setCleanCol(cols[0]);
-    if (cols.length && !edaCol) setEdaCol(cols[0]);
+    if (cols.length && !edaCol) {
+      const info = profile?.columns || [];
+      const categorical = info.find(
+        (c) => ["nominal", "ordinal", "binary"].includes(c.variable_type) && c.unique > 1 && c.unique <= 60
+      );
+      setEdaCol(categorical ? categorical.name : numericCols[0] || cols[0]);
+    }
     if (numericCols.length >= 2 && !scatterX) {
       setScatterX(numericCols[0]);
       setScatterY(numericCols[1]);
@@ -293,6 +389,13 @@ export default function App() {
     if (backendOnline) {
       try {
         await refreshBackendOverview(p.id);
+        // Reload the working rows so charts survive a page reload
+        try {
+          const rowPayload = await api.getRows(p.id);
+          setRawRows(rowPayload.rows || []);
+        } catch {
+          setRawRows([]);
+        }
       } catch {
         setBackendOverview(null);
         setFilename("");
@@ -436,6 +539,54 @@ export default function App() {
     }
   }
 
+  async function handleFindLabelGroups() {
+    if (!backendOnline || !activeId) return notify("Label suggestions need the connected backend and a project.", "error");
+    setBusy(true);
+    try {
+      const res = await api.getLabelSuggestions(activeId, cleanCol);
+      const all = res.columns || [];
+      const first = all.find((c) => c.column === cleanCol) || all[0] || null;
+      setLabelReport(first);
+      setLabelAccepted(first ? first.groups.map((_, i) => i) : []);
+      notify(
+        first
+          ? `${first.groups.length} group(s) of duplicate labels proposed for "${first.column}". Nothing is merged until you apply.`
+          : "No duplicate labels found in this column.",
+        "info"
+      );
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleApplyLabelMerges() {
+    if (!labelReport) return;
+    const mapping = {};
+    labelReport.groups.forEach((g, i) => {
+      if (!labelAccepted.includes(i)) return;
+      g.members.forEach((m) => {
+        if (m.label !== g.canonical) mapping[m.label] = g.canonical;
+      });
+    });
+    if (!Object.keys(mapping).length) return notify("No merges selected.", "error");
+    const step = { op: "standardize_labels", column: labelReport.column, params: { mapping } };
+    setBusy(true);
+    try {
+      setSteps((prev) => [...prev, step]);
+      await api.addCleaningStep(activeId, step);
+      await refreshBackendOverview(activeId);
+      setLabelReport(null);
+      setLabelAccepted([]);
+      notify(`Merged ${Object.keys(mapping).length} label(s). The quality score and charts update below.`, "success");
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleUndoStep() {
     if (!steps.length) return;
     setBusy(true);
@@ -501,6 +652,10 @@ export default function App() {
       p.before = statParams.before || numericCols[0];
       p.after = statParams.after || numericCols[1] || numericCols[0];
       if (testType === "wilcoxon") p.continuity = !!statParams.continuity;
+    }
+    if (testType === "outliers") {
+      p.column = statParams.column || numericCols[0];
+      p.method = statParams.method || "iqr";
     }
     if (testType === "chi_square") {
       p.row = statParams.row || cols[0];
@@ -638,7 +793,7 @@ export default function App() {
               <X className="w-4 h-4" />
             </button>
           </div>
-          <p className="text-[11px] text-slate-300 mt-0.5">v2.0 · Validated Biostats Suite</p>
+          <p className="text-[11px] text-slate-300 mt-0.5">v2.3 · Validated Biostats Suite</p>
           <div className="mt-3 inline-flex items-center gap-1.5 text-[11px] px-2 py-0.5 rounded-full bg-white/10">
             {backendOnline ? <Wifi className="w-3 h-3 text-emerald-400" /> : <WifiOff className="w-3 h-3 text-amber-300" />}
             {backendOnline ? "SciPy / FastAPI Connected" : "Offline Browser Mode"}
@@ -705,7 +860,7 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 min-w-0 overflow-y-auto">
-        <header className="bg-white border-b border-slate-200 px-4 md:px-6 py-3 flex items-center justify-between gap-3 sticky top-0 z-10">
+        <header className="bg-white border-b border-slate-200 px-4 md:px-6 py-3 flex flex-wrap items-center gap-x-3 gap-y-1 sticky top-0 z-10">
           <button
             type="button"
             onClick={() => setNavOpen(true)}
@@ -714,21 +869,22 @@ export default function App() {
           >
             <Menu className="w-5 h-5" />
           </button>
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 flex-1 overflow-hidden">
             <h1 className="font-semibold text-slate-900 truncate">
               {TABS.find((t) => t.id === activeTab)?.label}
             </h1>
             {filename && (
-              <p className="text-xs text-slate-500">
-                Active dataset: <span className="font-mono">{filename}</span>
+              <p className="text-xs text-slate-500 truncate">
+                <span className="hidden sm:inline">Active dataset: </span>
+                <span className="font-mono">{filename}</span>
                 {profile ? ` · ${profile.n_rows.toLocaleString()} rows × ${profile.n_cols} cols` : ""}
               </p>
             )}
           </div>
           {quality && (
-            <div className="flex items-center gap-2 text-xs">
-              <span className="text-slate-500">Data Quality:</span>
-              <span className="font-bold text-slate-900">{quality.score}/100</span>
+            <div className="flex shrink-0 items-center gap-1.5 text-xs">
+              <span className="text-slate-500 hidden sm:inline">Data Quality:</span>
+              <span className="font-bold text-slate-900 whitespace-nowrap">{quality.score}/100</span>
               {gradeBadge(quality.grade)}
             </div>
           )}
@@ -789,7 +945,7 @@ export default function App() {
                 {[
                   { label: "Observations", val: profile.n_rows.toLocaleString() },
                   { label: "Variables", val: profile.n_cols },
-                  { label: "Missing Cells", val: `${profile.total_missing_cells} (${profile.missing_pct}%)` },
+                  { label: "Missing Cells", val: `${missingCells(profile)} (${missingPct(profile)}%)` },
                   { label: "Exact Duplicates", val: profile.duplicate_rows },
                 ].map((k) => (
                   <div key={k.label} className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
@@ -800,10 +956,26 @@ export default function App() {
               </div>
 
               <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-                <div className="flex items-center justify-between mb-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                   <h3 className="font-semibold text-slate-900">Quality Audit Findings ({quality.issues_count})</h3>
-                  {gradeBadge(quality.grade)}
+                  <div className="flex items-center gap-2 text-xs">
+                    {backendOverview?.quality_raw && backendOverview.quality_raw.score !== quality.score && (
+                      <span className={`px-2 py-0.5 rounded font-medium ${quality.score > backendOverview.quality_raw.score ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"}`}>
+                        {quality.score > backendOverview.quality_raw.score ? "up from" : "down from"} {backendOverview.quality_raw.score} before cleaning
+                      </span>
+                    )}
+                    {gradeBadge(quality.grade)}
+                  </div>
                 </div>
+                {quality.formula_breakdown && (
+                  <p className="text-[11px] text-slate-500 mb-3">
+                    Score = 100
+                    {["completeness_penalty", "uniqueness_penalty", "validity_penalty", "consistency_penalty", "structural_penalty"].map((k) => (
+                      <span key={k}> {quality.formula_breakdown[k]} ({k.replace("_penalty", "")})</span>
+                    ))}
+                    {" "}= {quality.score}
+                  </p>
+                )}
                 {quality.issues.length === 0 ? (
                   <p className="text-sm text-emerald-700">No data quality issues detected.</p>
                 ) : (
@@ -839,7 +1011,7 @@ export default function App() {
                       {profile.columns.map((c) => (
                         <tr key={c.name}>
                           <td className="p-2 font-mono font-medium">{c.name}</td>
-                          <td className="p-2"><span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700">{c.type}</span></td>
+                          <td className="p-2"><span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700">{VARIABLE_TYPE_LABELS[c.variable_type] || c.variable_type || c.type || "unknown"}</span></td>
                           <td className="p-2">{c.non_null}</td>
                           <td className="p-2">{c.missing} ({c.missing_pct}%)</td>
                           <td className="p-2">{c.unique}</td>
@@ -858,10 +1030,21 @@ export default function App() {
               <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
                 <h3 className="font-semibold text-slate-900">Add Reproducible Cleaning Step</h3>
                 <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-                  <select value={cleanOp} onChange={(e) => setCleanOp(e.target.value)} className="border border-slate-300 rounded-lg px-3 py-2 text-sm">
+                  <select
+                    value={cleanOp}
+                    onChange={(e) => {
+                      setCleanOp(e.target.value);
+                      setCleanParamA("");
+                      setCleanParamB("");
+                      setLabelReport(null);
+                      setLabelAccepted([]);
+                    }}
+                    className="border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                  >
                     <option value="drop_duplicates">Drop Exact Duplicates</option>
                     <option value="trim_whitespace">Trim Whitespace</option>
                     <option value="standardize_case">Standardize Casing</option>
+                    <option value="standardize_labels">Standardize Labels (merge synonyms)</option>
                     <option value="impute">Impute / Drop Missing</option>
                     <option value="filter_range">Filter Numeric Range</option>
                     <option value="drop_column">Drop Column</option>
@@ -890,6 +1073,49 @@ export default function App() {
                     />
                   )}
                 </div>
+                {cleanOp === "standardize_labels" && (
+                  <div className="border border-slate-200 rounded-lg p-3 space-y-3 bg-slate-50">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button onClick={handleFindLabelGroups} disabled={busy || !backendOnline} className="px-3 py-1.5 bg-slate-800 hover:bg-slate-900 text-white rounded text-xs font-medium">
+                        Find label groups in "{cleanCol}"
+                      </button>
+                      <span className="text-xs text-slate-500">Proposes merges only. Nothing changes until you accept and apply.</span>
+                    </div>
+                    {labelReport && (
+                      <div className="space-y-2">
+                        <p className="text-xs text-slate-600">
+                          {labelReport.n_labels} distinct labels in "{labelReport.column}" &middot; {labelReport.groups.length} group(s) look like the same thing.
+                        </p>
+                        <div className="max-h-72 overflow-y-auto space-y-1.5">
+                          {labelReport.groups.map((g, i) => (
+                            <label key={i} className="flex items-start gap-2 bg-white border border-slate-200 rounded px-2.5 py-1.5 text-xs cursor-pointer">
+                              <input
+                                type="checkbox"
+                                className="mt-0.5"
+                                checked={labelAccepted.includes(i)}
+                                onChange={(e) => setLabelAccepted((prev) => (e.target.checked ? [...prev, i] : prev.filter((x) => x !== i)))}
+                              />
+                              <span className="min-w-0">
+                                <span className="font-semibold text-slate-900">Merge into "{g.canonical}"</span>
+                                <span className="text-slate-600"> &larr; {g.members.map((m) => `${m.label} (${m.count})`).join(", ")}</span>
+                                <span className="block text-[11px] text-slate-400">{g.reason}</span>
+                              </span>
+                            </label>
+                          ))}
+                        </div>
+                        {labelReport.multi_value_labels?.length > 0 && (
+                          <p className="text-[11px] text-slate-500">
+                            Left alone because they describe more than one place: {labelReport.multi_value_labels.join(", ")}.
+                          </p>
+                        )}
+                        <button onClick={handleApplyLabelMerges} disabled={busy || !labelAccepted.length} className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white rounded text-xs font-medium">
+                          Apply {labelAccepted.length} accepted merge(s)
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex flex-wrap gap-2">
                   <button onClick={handleAddCleaningStep} disabled={busy} className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium">
                     Apply Step
@@ -927,7 +1153,7 @@ export default function App() {
                 <div className="flex items-center justify-between mb-3">
                   <div>
                     <h3 className="font-semibold text-slate-900">Missingness Breakdown</h3>
-                    <p className="text-xs text-slate-500">Overall: {profile.missing_pct}% ({profile.total_missing_cells} missing cells)</p>
+                    <p className="text-xs text-slate-500">Overall: {missingPct(profile)}% ({missingCells(profile)} missing cells)</p>
                   </div>
                   <button onClick={handleRunMice} disabled={busy || !backendOnline} className="px-3 py-1.5 bg-brand-900 hover:bg-slate-800 disabled:opacity-40 text-white rounded-lg text-xs font-medium">
                     Run MICE Imputation Preview [Backend]
@@ -943,7 +1169,7 @@ export default function App() {
                       <span className="w-24 font-mono">{c.missing} ({c.missing_pct}%)</span>
                     </div>
                   ))}
-                  {profile.total_missing_cells === 0 && <p className="text-sm text-emerald-700">Zero missing values in current working dataset.</p>}
+                  {missingCells(profile) === 0 && <p className="text-sm text-emerald-700">Zero missing values in current working dataset.</p>}
                 </div>
               </div>
 
@@ -961,25 +1187,55 @@ export default function App() {
               )}
 
               {miceResult && (
-                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 text-sm text-emerald-900">
-                  MICE IterativeImputer preview: reduced missing cells from <b>{miceResult.missing_before}</b> to <b>{miceResult.missing_after}</b> ({miceResult.cells_imputed} imputed).
+                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 text-sm text-emerald-900 space-y-2">
+                  <p>
+                    Imputation preview: missing cells go from <b>{miceResult.missing_before}</b> to <b>{miceResult.missing_after}</b> ({miceResult.cells_imputed} filled).
+                  </p>
+                  {miceResult.imputed_by_column && Object.keys(miceResult.imputed_by_column).length > 0 && (
+                    <p className="text-xs">
+                      Filled: {Object.entries(miceResult.imputed_by_column).map(([k, v]) => `${k} (${v})`).join(", ")}.
+                    </p>
+                  )}
+                  {miceResult.skipped_columns?.length > 0 && (
+                    <p className="text-xs text-amber-800">
+                      Not filled: {miceResult.skipped_columns.map((c) => `${c.column} — ${c.reason}`).join("; ")}.
+                    </p>
+                  )}
+                  {miceResult.method && <p className="text-[11px] text-emerald-800">{miceResult.method}. This is a preview; it is not written into the dataset.</p>}
                 </div>
               )}
             </div>
           )}
 
           {/* STAGE 5: EDA & PLOTS */}
+          {activeTab === "eda" && workingRows.length === 0 && (
+            <div className="bg-white rounded-xl border border-dashed border-slate-300 p-10 text-center text-sm text-slate-500">
+              {profile ? "Loading the working rows for this project..." : "No dataset loaded yet. Go to Import to upload a file."}
+            </div>
+          )}
           {activeTab === "eda" && workingRows.length > 0 && (
             <div className="space-y-6">
+              {backendOverview?.dominance?.findings?.length > 0 && (
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 text-sm text-amber-900 space-y-2">
+                  <div className="font-semibold flex items-center gap-2"><AlertTriangle className="w-4 h-4" /> A single value dominates this file</div>
+                  {backendOverview.dominance.findings.map((f) => (
+                    <p key={f.column + f.label}>{f.message}</p>
+                  ))}
+                  <p className="text-xs text-amber-800">Check the source record before quoting any total that includes it.</p>
+                </div>
+              )}
               <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-                <div className="flex items-center justify-between mb-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                   <h3 className="font-semibold text-slate-900">Distribution Explorer</h3>
-                  <select value={edaCol} onChange={(e) => setEdaCol(e.target.value)} className="border border-slate-300 rounded px-2.5 py-1 text-sm">
+                  <select value={edaCol} onChange={(e) => setEdaCol(e.target.value)} className="border border-slate-300 rounded px-2.5 py-1 text-sm max-w-full">
                     {cols.map((c) => <option key={c} value={c}>{c}</option>)}
                   </select>
                 </div>
                 {numericCols.includes(edaCol) ? (
-                  <HistogramChart rows={workingRows} column={edaCol} />
+                  <>
+                    <HistogramChart rows={workingRows} column={edaCol} />
+                    <NumericSummary rows={workingRows} column={edaCol} />
+                  </>
                 ) : (
                   <BarCountChart rows={workingRows} column={edaCol} />
                 )}
@@ -1043,6 +1299,18 @@ export default function App() {
                       </select>
                       <select value={statParams.after} onChange={(e) => setStatParams({ ...statParams, after: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
                         {numericCols.map((c) => <option key={c} value={c}>After: {c}</option>)}
+                      </select>
+                    </>
+                  )}
+                  {testType === "outliers" && (
+                    <>
+                      <select value={statParams.column} onChange={(e) => setStatParams({ ...statParams, column: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                        {numericCols.map((c) => <option key={c} value={c}>Column: {c}</option>)}
+                      </select>
+                      <select value={statParams.method || "iqr"} onChange={(e) => setStatParams({ ...statParams, method: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                        <option value="iqr">IQR rule (1.5x)</option>
+                        <option value="zscore">Z-score (3.0)</option>
+                        <option value="modified_z">Modified Z / MAD (3.5)</option>
                       </select>
                     </>
                   )}
@@ -1255,8 +1523,11 @@ export default function App() {
                 {aiHistory.map((m, i) => (
                   <div key={i} className="border border-slate-200 rounded-lg p-3.5 text-sm space-y-1.5 bg-slate-50">
                     <div className="font-semibold text-slate-900">Q: {m.q}</div>
-                    <div className="whitespace-pre-wrap text-slate-700">{m.answer}</div>
-                    <div className="text-[11px] text-slate-400">Mode: {m.mode} · External data sent: {String(m.external_data_sent)}</div>
+                    <div className={`whitespace-pre-wrap ${m.answered === false ? "text-amber-800" : "text-slate-700"}`}>{m.answer}</div>
+                    <div className="text-[11px] text-slate-400">
+                      Mode: {m.mode} · External data sent: {String(m.external_data_sent)}
+                      {m.intent ? ` · Answered from: ${m.intent.replace(/_/g, " ")}` : ""}
+                    </div>
                   </div>
                 ))}
               </div>

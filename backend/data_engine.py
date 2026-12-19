@@ -12,6 +12,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from .labels import near_duplicate_groups
+
 SUPPORTED_EXTENSIONS = {".csv", ".tsv", ".xlsx", ".xls", ".txt"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB default safeguard
 
@@ -279,6 +281,112 @@ def profile_dataset(df: pd.DataFrame, overrides: Optional[Dict[str, str]] = None
     }
 
 
+def numeric_parse_report(df: pd.DataFrame, column: str) -> Dict[str, Any]:
+    """How many non-empty cells in a column actually parse as numbers."""
+    s = df[column]
+    non_null = s.dropna()
+    if non_null.empty:
+        return {"column": column, "non_empty": 0, "parsed": 0, "failed": 0, "failed_labels": []}
+    parsed = pd.to_numeric(non_null.astype(str).str.replace(",", "", regex=False), errors="coerce")
+    failed = non_null[parsed.isna()].astype(str).str.strip()
+    counts = failed.value_counts()
+    return {
+        "column": column,
+        "non_empty": int(len(non_null)),
+        "parsed": int(parsed.notna().sum()),
+        "failed": int(parsed.isna().sum()),
+        "failed_labels": [{"label": str(k), "count": int(v)} for k, v in counts.head(10).items()],
+    }
+
+
+_NAME_HINTS = ("name", "startup", "company", "firm", "title", "label", "entity", "investor", "person", "patient")
+_DATE_LIKE = re.compile(r"^\s*\d{4}[-/]\d{1,2}[-/]\d{1,2}|^\s*\d{1,2}[-/]\d{1,2}[-/]\d{2,4}")
+
+
+def _row_label(row: pd.Series, df: pd.DataFrame) -> str:
+    """Best human label for a row: a name-like text column, never a date or an id."""
+    def usable(col: str) -> bool:
+        if col not in row.index or pd.isna(row[col]):
+            return False
+        if pd.api.types.is_numeric_dtype(df[col]) or pd.api.types.is_datetime64_any_dtype(df[col]):
+            return False
+        text = str(row[col]).strip()
+        if not text or _DATE_LIKE.match(text):
+            return False
+        return True
+
+    for col in df.columns:
+        if any(h in col.lower() for h in _NAME_HINTS) and usable(col):
+            return str(row[col]).strip()
+    for col in df.columns:
+        if col not in row.index:
+            continue
+        if pd.api.types.is_object_dtype(df[col]) and df[col].nunique(dropna=True) >= max(5, int(0.5 * len(df))) and usable(col):
+            return str(row[col]).strip()
+    return "row %s" % (row.name,)
+
+
+def detect_dominant_values(
+    df: pd.DataFrame,
+    columns: Optional[List[str]] = None,
+    share_threshold: float = 0.25,
+    ratio_threshold: float = 20.0,
+) -> Dict[str, Any]:
+    """
+    Flag single values that dominate a magnitude column: a large share of the column
+    total and a large multiple of the median of the rest. Plain language, no jargon.
+    """
+    findings: List[Dict[str, Any]] = []
+    checked: List[str] = []
+    for col in (columns or list(df.columns)):
+        num = pd.to_numeric(df[col].astype(str).str.replace(",", "", regex=False), errors="coerce")
+        vals = num.dropna()
+        if len(vals) < 10 or (vals < 0).any():
+            continue
+        total = float(vals.sum())
+        if total <= 0:
+            continue
+        checked.append(col)
+        top_idx = vals.idxmax()
+        top = float(vals.max())
+        share = top / total
+        rest = vals.drop(top_idx)
+        rest_median = float(rest.median()) if len(rest) else 0.0
+        ratio = (top / rest_median) if rest_median > 0 else None
+        if share < share_threshold:
+            continue
+        if ratio is not None and ratio < ratio_threshold:
+            continue
+        row = df.loc[top_idx]
+        label = _row_label(row, df)
+        ratio_txt = (
+            "%.0fx the median of the other %d values (%s)" % (ratio, len(rest), "{:,.0f}".format(rest_median))
+            if ratio else "far above every other value"
+        )
+        findings.append({
+            "column": col,
+            "row_index": int(top_idx) if isinstance(top_idx, (int, np.integer)) else str(top_idx),
+            "label": label,
+            "value": top,
+            "share_of_total": round(share * 100.0, 2),
+            "total": total,
+            "total_without": total - top,
+            "median_of_rest": rest_median,
+            "ratio_to_rest_median": round(ratio, 2) if ratio else None,
+            "message": (
+                "%s holds %s in '%s', which is %.1f%% of the column total of %s. It is %s. "
+                "Either this is a genuine value that dominates the file, or the figure was entered wrong - "
+                "check the source before quoting any total." % (label, "{:,.0f}".format(top), col, share * 100, "{:,.0f}".format(total), ratio_txt)
+            ),
+        })
+    findings.sort(key=lambda f: -f["share_of_total"])
+    return {
+        "checked_columns": checked,
+        "findings": findings,
+        "note": "Dominance is a prompt to check the source record, not proof of an error.",
+    }
+
+
 def assess_data_quality(df: pd.DataFrame) -> Dict[str, Any]:
     """
     Comprehensive Data Quality Assessment returning structured issues and transparent weighted score (0-100).
@@ -449,6 +557,72 @@ def assess_data_quality(df: pd.DataFrame) -> Dict[str, Any]:
                 "recommended_action": "Diastolic BP cannot equal or exceed Systolic BP. Verify possible swapped entries.",
             })
 
+    # Text where numbers are expected (e.g. "undisclosed" in an amount column)
+    for col in df.columns:
+        if pd.api.types.is_numeric_dtype(df[col]):
+            continue
+        rep = numeric_parse_report(df, col)
+        if rep["non_empty"] == 0:
+            continue
+        parse_share = rep["parsed"] / rep["non_empty"]
+        if parse_share >= 0.5 and rep["failed"] > 0:
+            validity_issues += 1
+            examples = ", ".join(e["label"] for e in rep["failed_labels"][:4])
+            issues.append({
+                "issue_type": "Non-Numeric Values in Numeric Column",
+                "column": col,
+                "affected_count": rep["failed"],
+                "severity": "HIGH",
+                "recommended_action": (
+                    "%d of %d cells hold text instead of a number (%s). They are silently excluded from every numeric "
+                    "statistic and chart. Decide per cell whether to treat it as missing or to correct it from the source."
+                    % (rep["failed"], rep["non_empty"], examples)
+                ),
+            })
+
+    # Values that dominate a magnitude column
+    dominance = detect_dominant_values(df)
+    for f in dominance["findings"]:
+        validity_issues += 1
+        issues.append({
+            "issue_type": "Dominant / Implausible Value",
+            "column": f["column"],
+            "affected_count": 1,
+            "severity": "HIGH",
+            "recommended_action": f["message"],
+        })
+
+    # Near-duplicate category labels (same idea, several spellings)
+    for col in df.columns:
+        if pd.api.types.is_numeric_dtype(df[col]):
+            continue
+        non_null = df[col].dropna().astype(str)
+        if non_null.nunique() < 3 or non_null.nunique() > 200:
+            continue
+        # Free-text columns (long descriptions) are not categories; proposing merges
+        # there is noise, so require short labels.
+        if float(non_null.str.len().median()) > 28:
+            continue
+        groups = near_duplicate_groups(df[col], col)
+        if not groups:
+            continue
+        extra_labels = sum(len(g["members"]) - 1 for g in groups)
+        if extra_labels <= 0:
+            continue
+        consistency_issues += 1
+        example = groups[0]
+        example_txt = " / ".join("'%s'" % m["label"] for m in example["members"][:3])
+        issues.append({
+            "issue_type": "Near-Duplicate Category Labels",
+            "column": col,
+            "affected_count": int(extra_labels),
+            "severity": "MEDIUM",
+            "recommended_action": (
+                "%d group(s) of labels describe the same thing, %d redundant spelling(s) in total (for example %s). "
+                "Review and merge them in Clean Pipeline -> Standardize Labels." % (len(groups), extra_labels, example_txt)
+            ),
+        })
+
     total_cells = max(n_rows * len(df.columns), 1)
     overall_miss_pct = float(df.isna().sum().sum()) / total_cells * 100.0
     dup_pct = dup_count / n_rows * 100.0
@@ -456,7 +630,13 @@ def assess_data_quality(df: pd.DataFrame) -> Dict[str, Any]:
     pen_complete = min(30.0, overall_miss_pct * 1.5)
     pen_unique = min(20.0, dup_pct * 2.0)
     pen_valid = min(25.0, validity_issues * 5.0)
-    pen_consist = min(15.0, consistency_issues * 3.0)
+    # Proportional to the number of redundant labels/whitespace problems so that
+    # merging or fixing them visibly raises the score instead of jumping between
+    # coarse steps.
+    redundant_labels = sum(
+        int(i["affected_count"]) for i in issues if i["issue_type"] == "Near-Duplicate Category Labels"
+    )
+    pen_consist = min(15.0, consistency_issues * 1.0 + redundant_labels * 0.4)
     pen_struct = min(10.0, (structural_issues + dup_cols) * 2.5)
     score = round(max(0.0, 100.0 - pen_complete - pen_unique - pen_valid - pen_consist - pen_struct), 1)
 
@@ -566,18 +746,35 @@ def apply_cleaning_step(df: pd.DataFrame, step: Dict[str, Any]) -> Tuple[pd.Data
             affected = int((before != after).sum())
             out.loc[mask, col] = after
     elif op == "standardize_case":
-        if col in out.columns:
-            mode = params.get("case", "title")
-            mask = out[col].notna()
-            before = out.loc[mask, col].astype(str)
-            if mode == "title":
-                after = before.str.strip().str.title()
-            elif mode == "lower":
-                after = before.str.strip().str.lower()
-            else:
-                after = before.str.strip().str.upper()
-            affected = int((before != after).sum())
-            out.loc[mask, col] = after
+        if col not in out.columns:
+            raise ValueError(f"Column '{col}' not found.")
+        mode = str(params.get("case", "title")).strip().lower()
+        if mode not in {"title", "lower", "upper"}:
+            raise ValueError(
+                "Standardize Casing needs case='title', 'lower' or 'upper' - got %r. Nothing was changed." % (params.get("case"),)
+            )
+        mask = out[col].notna()
+        before = out.loc[mask, col].astype(str)
+        cleaned = before.str.strip()
+        if mode == "title":
+            after = cleaned.str.title()
+        elif mode == "lower":
+            after = cleaned.str.lower()
+        else:
+            after = cleaned.str.upper()
+        affected = int((before != after).sum())
+        out.loc[mask, col] = after
+    elif op == "standardize_labels":
+        if col not in out.columns:
+            raise ValueError(f"Column '{col}' not found.")
+        mapping = params.get("mapping") or {}
+        if not isinstance(mapping, dict) or not mapping:
+            raise ValueError("Standardize Labels needs a non-empty mapping of {old label: new label}.")
+        mask = out[col].notna()
+        before = out.loc[mask, col].astype(str)
+        after = before.map(lambda v: mapping.get(v, mapping.get(str(v).strip(), v)))
+        affected = int((before.astype(str) != after.astype(str)).sum())
+        out.loc[mask, col] = after
     elif op == "replace_value":
         if col in out.columns:
             old_v = params.get("old_value")
@@ -613,7 +810,11 @@ def apply_cleaning_step(df: pd.DataFrame, step: Dict[str, Any]) -> Tuple[pd.Data
         out = out.dropna(subset=cols).reset_index(drop=True)
         affected = before - len(out)
     elif op == "filter_range":
-        if col in out.columns:
+        if params.get("min") in (None, "") and params.get("max") in (None, ""):
+            raise ValueError("Filter Numeric Range needs a minimum, a maximum, or both. Nothing was changed.")
+        if col not in out.columns:
+            raise ValueError(f"Column '{col}' not found.")
+        if True:
             num = pd.to_numeric(out[col], errors="coerce")
             keep = pd.Series(True, index=out.index)
             if params.get("min") is not None:

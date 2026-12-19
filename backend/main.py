@@ -1,5 +1,5 @@
 """
-Data Analysis Studio v2.2 - FastAPI Backend Server
+Data Analysis Studio v2.3 - FastAPI Backend Server
 22 REST endpoints covering Excel sheet discovery, file import, profiling,
 quality scoring, reproducible cleaning with undo/reset, Little's MCAR & MICE,
 SciPy/statsmodels testing, p-value adjustment, Python/R codegen,
@@ -9,20 +9,23 @@ from __future__ import annotations
 import io
 import os
 import re
+import secrets
 import tempfile
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 import pandas as pd
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from contextvars import ContextVar
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
 
 from .data_engine import (
     MAX_UPLOAD_BYTES, import_dataset, list_excel_sheets, profile_dataset,
-    assess_data_quality, detect_outliers, run_pipeline,
+    assess_data_quality, detect_outliers, detect_dominant_values, run_pipeline,
 )
-from .missing_data import analyze_missing_data, mice_impute
+from .labels import suggest_label_merges, build_mapping
+from .missing_data import analyze_missing_data, mice_impute, mice_impute_detailed
 from .stats_engine import (
     descriptive_numeric, frequency_table, crosstab_table, test_normality,
     two_sample_ttest, paired_ttest, mann_whitney_u, wilcoxon_signed_rank,
@@ -36,7 +39,7 @@ from .report_engine import generate_pdf_report, generate_docx_report
 from .database import StudioDatabase
 from .ai_proxy import local_deterministic_interpret, call_external_llm_proxy
 
-app = FastAPI(title="Data Analysis Studio v2.2 API", version="2.2.0")
+app = FastAPI(title="Data Analysis Studio v2.3 API", version="2.3.0")
 ALLOWED_ORIGINS = os.environ.get("DAS_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000").split(",")
 app.add_middleware(
     CORSMiddleware,
@@ -46,7 +49,71 @@ app.add_middleware(
     allow_headers=["Content-Type"],
 )
 
-DB = StudioDatabase(os.environ.get("DAS_DB_PATH", "data_analysis_studio.db"))
+OWNER_COOKIE = "das_owner"
+_VALID_OWNER = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+_owner_ctx: ContextVar[str] = ContextVar("das_owner", default="")
+
+
+class _ScopedDatabase(StudioDatabase):
+    """StudioDatabase that always acts as the caller's own owner token.
+
+    A visitor only ever sees, opens, changes or deletes the projects created in
+    their own browser. Nothing is shared between visitors.
+    """
+
+    def list_projects(self, owner=None):  # type: ignore[override]
+        return super().list_projects(_owner_ctx.get())
+
+    def get_project(self, pid, owner=None):  # type: ignore[override]
+        return super().get_project(pid, _owner_ctx.get())
+
+    def create_project(self, name, description="", owner=None):  # type: ignore[override]
+        return super().create_project(name, description, _owner_ctx.get())
+
+    def delete_project(self, pid, owner=None):  # type: ignore[override]
+        return super().delete_project(pid, _owner_ctx.get())
+
+    def duplicate_project(self, pid, new_name=None, owner=None):  # type: ignore[override]
+        return super().duplicate_project(pid, new_name, _owner_ctx.get())
+
+
+DB = _ScopedDatabase(os.environ.get("DAS_DB_PATH", "data_analysis_studio.db"))
+
+
+@app.middleware("http")
+async def _owner_middleware(request: Request, call_next):
+    """Give every browser a private owner token; never reuse someone else's."""
+    token = request.cookies.get(OWNER_COOKIE, "")
+    issue_new = not bool(_VALID_OWNER.match(token or ""))
+    if issue_new:
+        token = secrets.token_urlsafe(24)
+    _owner_ctx.set(token)
+    response = await call_next(request)
+    if issue_new:
+        response.set_cookie(
+            OWNER_COOKIE, token, max_age=60 * 60 * 24 * 365, httponly=True,
+            samesite="lax", path="/",
+        )
+    return response
+
+
+def _records_json(frame: pd.DataFrame, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+    """DataFrame -> JSON-safe records (NaN becomes null, timestamps become ISO strings)."""
+    head = frame.head(limit) if limit else frame
+    clean: List[Dict[str, Any]] = []
+    for rec in head.to_dict(orient="records"):
+        row: Dict[str, Any] = {}
+        for k, v in rec.items():
+            if v is None or (isinstance(v, float) and pd.isna(v)) or (not isinstance(v, (str, int, float, bool)) and pd.isna(v)):
+                row[str(k)] = None
+            elif isinstance(v, (pd.Timestamp, datetime)):
+                row[str(k)] = v.isoformat()
+            elif isinstance(v, (int, float, str, bool)):
+                row[str(k)] = v
+            else:
+                row[str(k)] = str(v)
+        clean.append(row)
+    return clean
 
 
 def _safe_filename(name: str) -> str:
@@ -88,6 +155,20 @@ def _load_working_df(project_id: str) -> tuple[Dict[str, Any], pd.DataFrame, Lis
     raw_df = pd.read_csv(io.StringIO(proj["raw_csv"]))
     working_df, log = run_pipeline(raw_df, proj["cleaning_steps"])
     return proj, working_df, log
+
+
+def _report_numeric_columns(df: pd.DataFrame) -> List[str]:
+    """Numeric columns that actually hold numbers.
+
+    An all-empty column is stored as float64 by pandas but has nothing to
+    summarise; asking for its mean raised a ValueError and took the whole
+    report down with an HTTP 500.
+    """
+    out: List[str] = []
+    for c in df.select_dtypes(include=["number"]).columns:
+        if int(df[c].notna().sum()) >= 2:
+            out.append(c)
+    return out
 
 
 def build_analyses_spec(analyses_records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -153,7 +234,7 @@ class AIQuestionPayload(BaseModel):
 
 @app.get("/api/health")
 def health() -> Dict[str, Any]:
-    return {"status": "ok", "version": "2.2.0", "external_ai_configured": bool(os.environ.get("GEMINI_API_KEY"))}
+    return {"status": "ok", "version": "2.3.0", "external_ai_configured": bool(os.environ.get("GEMINI_API_KEY"))}
 
 
 @app.post("/api/excel/sheets")
@@ -227,17 +308,51 @@ async def upload_dataset(project_id: str, file: UploadFile = File(...), sheet_na
 @app.get("/api/projects/{project_id}/overview")
 def project_overview(project_id: str):
     proj, df, log = _load_working_df(project_id)
+    quality = assess_data_quality(df)
+    raw_quality = quality
+    if proj["cleaning_steps"] and proj["raw_csv"]:
+        try:
+            raw_df = pd.read_csv(io.StringIO(proj["raw_csv"]))
+            raw_quality = assess_data_quality(raw_df)
+        except Exception:
+            raw_quality = quality
     return {
         "project": {
             "id": proj["id"], "name": proj["name"], "description": proj["description"],
             "raw_filename": proj["raw_filename"], "analysis_count": len(proj["analyses"]),
-            "report_count": len(proj["reports"]),
+            "report_count": len(proj["reports"]), "cleaning_step_count": len(proj["cleaning_steps"]),
         },
         "profile": profile_dataset(df, proj["overrides"]),
-        "quality": assess_data_quality(df),
+        "quality": quality,
+        "quality_raw": raw_quality,
+        "dominance": detect_dominant_values(df),
         "missing": analyze_missing_data(df),
         "cleaning_log": log,
     }
+
+
+@app.get("/api/projects/{project_id}/rows")
+def project_rows(project_id: str, limit: int = 5000):
+    """Working dataset as JSON rows so a reopened project can draw its charts."""
+    proj, df, _ = _load_working_df(project_id)
+    limit = max(1, min(limit, 50000))
+    clean = _records_json(df, limit)
+    return {"rows": clean, "columns": [str(c) for c in df.columns], "n_rows": int(len(df)), "truncated": bool(len(df) > limit)}
+
+
+@app.get("/api/projects/{project_id}/standardize/suggestions")
+def standardization_suggestions(project_id: str, column: Optional[str] = None, max_groups: int = 40):
+    """Propose label merges. Nothing is changed until the user accepts a group."""
+    proj, df, _ = _load_working_df(project_id)
+    columns = [column] if column and column in df.columns else [
+        c for c in df.columns if not pd.api.types.is_numeric_dtype(df[c])
+    ]
+    reports = []
+    for col in columns:
+        rep = suggest_label_merges(df[col], col)
+        if rep["groups"] or rep["multi_value_labels"]:
+            reports.append(rep)
+    return {"columns": reports, "note": "Nothing is merged until you accept a group."}
 
 
 @app.get("/api/projects/{project_id}/export/csv")
@@ -294,15 +409,19 @@ def reset_cleaning_pipeline(project_id: str):
 def run_mice_imputation(project_id: str, payload: MicePayload):
     proj, df, _ = _load_working_df(project_id)
     try:
-        imputed_df = mice_impute(df, columns=payload.columns, random_state=payload.random_state, max_iter=payload.max_iter)
+        detail = mice_impute_detailed(df, columns=payload.columns, random_state=payload.random_state, max_iter=payload.max_iter)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    imputed_df = detail["data"]
     before_miss = int(df.isna().sum().sum())
     after_miss = int(imputed_df.isna().sum().sum())
     return {
         "missing_before": before_miss, "missing_after": after_miss,
-        "cells_imputed": before_miss - after_miss,
-        "preview": imputed_df.head(20).where(pd.notna(imputed_df.head(20)), None).to_dict(orient="records"),
+        "cells_imputed": detail["cells_imputed"],
+        "imputed_by_column": detail["imputed_by_column"],
+        "skipped_columns": detail["skipped_columns"],
+        "method": detail["method"],
+        "preview": _records_json(imputed_df, 20),
     }
 
 
@@ -414,7 +533,10 @@ def ai_interpret(project_id: str, payload: AIQuestionPayload):
             raise HTTPException(status_code=403, detail=str(exc))
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
-    return local_deterministic_interpret(payload.question, profile, quality, missing, completed)
+    return local_deterministic_interpret(
+        payload.question, profile, quality, missing, completed,
+        df=df, dominance=detect_dominant_values(df),
+    )
 
 
 @app.get("/api/projects/{project_id}/report/{fmt}")
@@ -425,8 +547,13 @@ def export_report(project_id: str, fmt: str, background_tasks: BackgroundTasks):
     profile = profile_dataset(df, proj["overrides"])
     quality = assess_data_quality(df)
     missing = analyze_missing_data(df)
-    num_cols = df.select_dtypes(include=["number"]).columns.tolist()
-    descriptives = [descriptive_numeric(df, c) for c in num_cols[:12]]
+    num_cols = _report_numeric_columns(df)
+    descriptives = []
+    for c in num_cols[:12]:
+        try:
+            descriptives.append(descriptive_numeric(df, c))
+        except (ValueError, KeyError):
+            continue
     stat_results = [a["result"] for a in proj["analyses"]]
     plot_col = num_cols[0] if num_cols else None
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=f".{fmt}")
