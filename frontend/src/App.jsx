@@ -390,6 +390,7 @@ export default function App() {
 
   async function handleSelectProject(p) {
     setActiveId(p.id);
+    if (backendOnline) setBackendOverview(null); // show the loading line, not the previous project's audit
     setLatestResult(null);
     setMiceResult(null);
     setAiHistory([]);
