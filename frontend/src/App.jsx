@@ -313,13 +313,6 @@ export default function App() {
   const localQuality = useMemo(() => (workingRows.length ? assessQualityOffline(workingRows) : null), [workingRows]);
 
   const profile = backendOnline && backendOverview ? backendOverview.profile : localProfile;
-  const defaultEdaCol = useMemo(() => {
-    const info = profile?.columns || [];
-    const categorical = info.find(
-      (c) => ["nominal", "ordinal", "binary"].includes(c.variable_type) && c.unique > 1 && c.unique <= 60
-    );
-    return categorical?.name || numericCols[0] || (info[0]?.name ?? "");
-  }, [profile, numericCols]);
   const quality = backendOnline && backendOverview ? backendOverview.quality : localQuality;
   const numericCols = useMemo(() => {
     const info = profile?.columns || [];
@@ -341,6 +334,15 @@ export default function App() {
       .map((c) => c.name);
     return [...new Set([...declared, ...numericLike])];
   }, [profile, workingRows]);
+
+  const defaultEdaCol = useMemo(() => {
+    const info = profile?.columns || [];
+    const categorical = info.find(
+      (c) => ["nominal", "ordinal", "binary"].includes(c.variable_type) && c.unique > 1 && c.unique <= 60
+    );
+    return categorical?.name || numericCols[0] || (info[0]?.name ?? "");
+  }, [profile, numericCols]);
+
 
   useEffect(() => {
     if (cols.length && !cleanCol) setCleanCol(cols[0]);
