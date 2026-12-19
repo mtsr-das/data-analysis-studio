@@ -1,0 +1,1345 @@
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  Activity, AlertTriangle, BarChart3, Bot, CheckCircle2, Code2,
+  Database, Download, FileSpreadsheet, FileText, FolderPlus, Layers, Menu,
+  RefreshCw, ShieldCheck, Sparkles, Trash2, Undo2, Upload, Wifi, WifiOff, X,
+} from "lucide-react";
+import { api } from "./lib/api.js";
+import { deleteProjectById as idbDeleteProject, loadAllProjects as idbListProjects, saveProject as idbSaveProject } from "./lib/db.js";
+import {
+  assessQualityOffline, extractSheetRows, getColumns, offlineAIInterpret,
+  parseWorkbookMeta, profileRows, replayPipelineOffline, runOfflineStatTest,
+} from "./lib/dataOps.js";
+import { benjaminiHochberg } from "./lib/statsEngine.js";
+import { BarCountChart, CorrelationHeatmap, HistogramChart, ScatterPlot } from "./components/Charts.jsx";
+
+const TABS = [
+  { id: "import", label: "Import", icon: Upload },
+  { id: "overview", label: "Inspect & Quality", icon: Database },
+  { id: "clean", label: "Clean Pipeline", icon: Layers },
+  { id: "missing", label: "Missing Data", icon: AlertTriangle },
+  { id: "eda", label: "EDA & Plots", icon: BarChart3 },
+  { id: "stats", label: "Statistical Tests", icon: Activity },
+  { id: "ai", label: "AI Analyst", icon: Bot },
+  { id: "code", label: "Python / R Code", icon: Code2 },
+  { id: "report", label: "Reports & Export", icon: FileText },
+];
+
+const TEST_OPTIONS = [
+  { value: "descriptive", label: "Descriptive Statistics (Mean/SD/Median/IQR)" },
+  { value: "welch_t", label: "Welch's Two-Sample t-test (Default)" },
+  { value: "student_t", label: "Student's t-test (Equal Variance)" },
+  { value: "paired_t", label: "Paired Samples t-test" },
+  { value: "mann_whitney", label: "Mann-Whitney U Test" },
+  { value: "wilcoxon", label: "Wilcoxon Signed-Rank Test" },
+  { value: "anova", label: "One-Way ANOVA (+ Tukey HSD)" },
+  { value: "kruskal", label: "Kruskal-Wallis H Test" },
+  { value: "chi_square", label: "Pearson Chi-Square (+ Yates)" },
+  { value: "fisher", label: "Fisher's Exact Test (2x2)" },
+  { value: "correlation", label: "Correlation (Pearson / Spearman / Kendall)" },
+  { value: "normality", label: "Normality (Shapiro-Wilk) [Backend]" },
+  { value: "ols", label: "Multiple Linear Regression (OLS) [Backend]" },
+  { value: "logit", label: "Binary Logistic Regression [Backend]" },
+  { value: "epi_2x2", label: "Epidemiological 2x2 (RR, OR, RD, NNT)" },
+  { value: "diagnostic_2x2", label: "Diagnostic 2x2 (Sens, Spec, PPV, NPV, LR)" },
+  { value: "roc", label: "ROC / AUC Analysis [Backend]" },
+  { value: "kaplan_meier", label: "Kaplan-Meier Survival + Log-Rank [Backend]" },
+  { value: "cox_ph", label: "Cox Proportional Hazards (adjusted HR) [Backend]" },
+];
+
+function fmtNum(value, digits = 4) {
+  if (value === null || value === undefined || Number.isNaN(value)) return "NA";
+  return typeof value === "number" ? value.toFixed(digits) : String(value);
+}
+
+function CoxResultTable({ result }) {
+  const coefs = result.coefficients || [];
+  const ph = result.proportional_hazards || {};
+  return (
+    <div className="space-y-3">
+      <p className="text-xs text-slate-600">
+        Cox proportional hazards ({result.ties} ties) · n = {result.n} · events = {result.events} · censored ={" "}
+        {result.censored} · Harrell C = {fmtNum(result.concordance_index, 3)} · likelihood-ratio chi2 ={" "}
+        {fmtNum(result.llr_statistic, 3)} on {result.llr_df} df (p = {fmtNum(result.llr_p_value, 4)})
+      </p>
+      <table className="w-full text-xs border-collapse">
+        <thead>
+          <tr className="bg-slate-100 text-slate-700">
+            <th className="text-left p-2 border border-slate-200">Term</th>
+            <th className="text-right p-2 border border-slate-200">HR</th>
+            <th className="text-right p-2 border border-slate-200">95% CI</th>
+            <th className="text-right p-2 border border-slate-200">SE (log HR)</th>
+            <th className="text-right p-2 border border-slate-200">z</th>
+            <th className="text-right p-2 border border-slate-200">p</th>
+          </tr>
+        </thead>
+        <tbody>
+          {coefs.map((c) => (
+            <tr key={c.term}>
+              <td className="p-2 border border-slate-200 font-mono">{c.term}</td>
+              <td className="p-2 border border-slate-200 text-right">{fmtNum(c.hazard_ratio, 4)}</td>
+              <td className="p-2 border border-slate-200 text-right">
+                [{fmtNum(c.hr_ci_95_low, 4)}, {fmtNum(c.hr_ci_95_high, 4)}]
+              </td>
+              <td className="p-2 border border-slate-200 text-right">{fmtNum(c.se, 4)}</td>
+              <td className="p-2 border border-slate-200 text-right">{fmtNum(c.z_stat, 3)}</td>
+              <td className="p-2 border border-slate-200 text-right">{fmtNum(c.p_value, 4)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {ph.performed ? (
+        <p className="text-xs text-slate-600">
+          Proportional hazards check (scaled Schoenfeld residuals): global chi2 = {fmtNum(ph.global_chi2, 3)} on{" "}
+          {ph.global_df} df, p = {fmtNum(ph.global_p_value, 4)}. {ph.caveat}
+        </p>
+      ) : (
+        <p className="text-xs text-amber-700">Proportional hazards diagnostic not performed: {ph.reason || "not available"}.</p>
+      )}
+      <p className="text-xs text-slate-500">
+        Adjusted hazard ratios from the Cox model; use Kaplan-Meier for unadjusted survival curves and the log-rank
+        test for an unadjusted comparison between groups.
+      </p>
+    </div>
+  );
+}
+
+function downloadBlob(content, filename, mime = "text/plain;charset=utf-8") {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function rowsToCsv(rows) {
+  if (!rows.length) return "";
+  const cols = Object.keys(rows[0]);
+  const esc = (v) => {
+    const s = v === null || v === undefined ? "" : String(v);
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  return [cols.join(","), ...rows.map((r) => cols.map((c) => esc(r[c])).join(","))].join("\n");
+}
+
+function buildClientPythonCode(filename, steps, analyses) {
+  const lines = [
+    "# Data Analysis Studio v2.0 — Offline Generated Python Script",
+    "import pandas as pd, numpy as np",
+    "from scipy import stats",
+    `df = pd.read_csv(${JSON.stringify(filename || "dataset.csv")})`,
+    "raw_df = df.copy(deep=True)",
+    "",
+  ];
+  steps.forEach((s, i) => {
+    lines.push(`# Step ${i + 1}: ${s.op}${s.column ? ` on ${s.column}` : ""}`);
+    if (s.op === "drop_duplicates") lines.push("df = df.drop_duplicates().reset_index(drop=True)");
+    if (s.op === "drop_column") lines.push(`df = df.drop(columns=[${JSON.stringify(s.column)}], errors='ignore')`);
+    if (s.op === "trim_whitespace") lines.push(`df[${JSON.stringify(s.column)}] = df[${JSON.stringify(s.column)}].astype(str).str.strip()`);
+    if (s.op === "standardize_case") lines.push(`df[${JSON.stringify(s.column)}] = df[${JSON.stringify(s.column)}].astype(str).str.strip().str.title()`);
+    if (s.op === "impute" && s.params?.strategy === "median") lines.push(`df[${JSON.stringify(s.column)}] = pd.to_numeric(df[${JSON.stringify(s.column)}], errors='coerce').fillna(pd.to_numeric(df[${JSON.stringify(s.column)}], errors='coerce').median())`);
+    if (s.op === "impute" && s.params?.strategy === "mean") lines.push(`df[${JSON.stringify(s.column)}] = pd.to_numeric(df[${JSON.stringify(s.column)}], errors='coerce').fillna(pd.to_numeric(df[${JSON.stringify(s.column)}], errors='coerce').mean())`);
+    if (s.op === "filter_range") {
+      if (s.params?.min !== undefined && s.params?.min !== "") lines.push(`df = df[pd.to_numeric(df[${JSON.stringify(s.column)}], errors='coerce') >= ${Number(s.params.min)}]`);
+      if (s.params?.max !== undefined && s.params?.max !== "") lines.push(`df = df[pd.to_numeric(df[${JSON.stringify(s.column)}], errors='coerce') <= ${Number(s.params.max)}]`);
+    }
+  });
+  lines.push("", "df.to_csv('cleaned_dataset.csv', index=False)");
+  lines.push("print(df.describe(include='all'))");
+  lines.push(`# Completed analyses in session: ${analyses.length}`);
+  return lines.join("\n") + "\n";
+}
+
+export default function App() {
+  const [backendOnline, setBackendOnline] = useState(false);
+  const [extAiReady, setExtAiReady] = useState(false);
+  const [activeTab, setActiveTab] = useState("import");
+  const [navOpen, setNavOpen] = useState(false);
+  const [projects, setProjects] = useState([]);
+  const [activeId, setActiveId] = useState(null);
+  const [newProjName, setNewProjName] = useState("");
+  const [statusMsg, setStatusMsg] = useState({ type: "", text: "" });
+  const [busy, setBusy] = useState(false);
+
+  // Active dataset state (works seamlessly in both modes)
+  const [rawRows, setRawRows] = useState([]);
+  const [filename, setFilename] = useState("");
+  const [pendingFile, setPendingFile] = useState(null);
+  const [excelSheets, setExcelSheets] = useState([]);
+  const [selectedSheet, setSelectedSheet] = useState("");
+  const [steps, setSteps] = useState([]);
+  const [backendOverview, setBackendOverview] = useState(null);
+  const [analyses, setAnalyses] = useState([]);
+
+  // Cleaning form
+  const [cleanOp, setCleanOp] = useState("drop_duplicates");
+  const [cleanCol, setCleanCol] = useState("");
+  const [cleanParamA, setCleanParamA] = useState("median");
+  const [cleanParamB, setCleanParamB] = useState("");
+
+  // EDA form
+  const [edaCol, setEdaCol] = useState("");
+  const [scatterX, setScatterX] = useState("");
+  const [scatterY, setScatterY] = useState("");
+  const [scatterG, setScatterG] = useState("");
+
+  // Stats form
+  const [testType, setTestType] = useState("welch_t");
+  const [statParams, setStatParams] = useState({
+    column: "", outcome: "", group: "", before: "", after: "",
+    row: "", col: "", x: "", y: "", method: "pearson",
+    predictors: [], time: "", event: "", score: "", target: "",
+    a: 20, b: 80, c: 10, d: 90, tp: 45, fp: 5, fn: 8, tn: 62,
+    continuity: true, yates: true,
+  });
+  const [latestResult, setLatestResult] = useState(null);
+  const [fdrResult, setFdrResult] = useState(null);
+
+  // AI form
+  const [aiQuestion, setAiQuestion] = useState("");
+  const [useExtAi, setUseExtAi] = useState(false);
+  const [userConsent, setUserConsent] = useState(false);
+  const [aiHistory, setAiHistory] = useState([]);
+
+  // Codegen
+  const [codeLang, setCodeLang] = useState("python");
+  const [codeText, setCodeText] = useState("");
+
+  // MICE preview
+  const [miceResult, setMiceResult] = useState(null);
+
+  const notify = (text, type = "info") => {
+    setStatusMsg({ type, text });
+    if (type !== "error") setTimeout(() => setStatusMsg((m) => (m.text === text ? { type: "", text: "" } : m)), 4500);
+  };
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const h = await api.health();
+        setBackendOnline(true);
+        setExtAiReady(!!h.external_ai_configured);
+        const list = await api.listProjects();
+        setProjects(list.projects || []);
+      } catch {
+        setBackendOnline(false);
+        const local = await idbListProjects();
+        setProjects(local);
+      }
+    })();
+  }, []);
+
+  const offlinePipeline = useMemo(() => replayPipelineOffline(rawRows, steps), [rawRows, steps]);
+  const workingRows = offlinePipeline.rows;
+  const cols = useMemo(() => getColumns(workingRows), [workingRows]);
+  const localProfile = useMemo(() => (workingRows.length ? profileRows(workingRows) : null), [workingRows]);
+  const localQuality = useMemo(() => (workingRows.length ? assessQualityOffline(workingRows) : null), [workingRows]);
+
+  const profile = backendOnline && backendOverview ? backendOverview.profile : localProfile;
+  const quality = backendOnline && backendOverview ? backendOverview.quality : localQuality;
+  const numericCols = useMemo(
+    () => (profile?.columns || []).filter((c) => c.type === "numeric" || c.type === "binary").map((c) => c.name),
+    [profile]
+  );
+
+  useEffect(() => {
+    if (cols.length && !cleanCol) setCleanCol(cols[0]);
+    if (cols.length && !edaCol) setEdaCol(cols[0]);
+    if (numericCols.length >= 2 && !scatterX) {
+      setScatterX(numericCols[0]);
+      setScatterY(numericCols[1]);
+    }
+  }, [cols, numericCols]);
+
+  async function refreshBackendOverview(pid) {
+    const ov = await api.getOverview(pid);
+    setBackendOverview(ov);
+    setFilename(ov.project?.raw_filename || "");
+    const an = await api.listAnalyses(pid);
+    setAnalyses(an.analyses || []);
+    setSteps((ov.cleaning_log || []).map((l) => ({ op: l.op, column: l.column, params: l.params })));
+  }
+
+  async function handleCreateProject(e) {
+    e.preventDefault();
+    const name = newProjName.trim() || `Study_${projects.length + 1}`;
+    try {
+      if (backendOnline) {
+        const p = await api.createProject(name);
+        const list = await api.listProjects();
+        setProjects(list.projects || []);
+        setActiveId(p.id);
+        setBackendOverview(null);
+      } else {
+        const p = { id: crypto.randomUUID(), name, rawRows: [], filename: "", steps: [], analyses: [] };
+        await idbSaveProject(p);
+        setProjects(await idbListProjects());
+        setActiveId(p.id);
+      }
+      setRawRows([]); setSteps([]); setAnalyses([]); setLatestResult(null); setNewProjName("");
+      notify(`Created project "${name}".`, "success");
+    } catch (err) {
+      notify(err.message, "error");
+    }
+  }
+
+  async function handleSelectProject(p) {
+    setActiveId(p.id);
+    setLatestResult(null);
+    setMiceResult(null);
+    setAiHistory([]);
+    if (backendOnline) {
+      try {
+        await refreshBackendOverview(p.id);
+      } catch {
+        setBackendOverview(null);
+        setFilename("");
+        setSteps([]);
+        setAnalyses([]);
+      }
+    } else {
+      setRawRows(p.rawRows || []);
+      setFilename(p.filename || "");
+      setSteps(p.steps || []);
+      setAnalyses(p.analyses || []);
+    }
+  }
+
+  async function handleDeleteProject(id) {
+    if (backendOnline) {
+      await api.deleteProject(id);
+      setProjects((await api.listProjects()).projects || []);
+    } else {
+      await idbDeleteProject(id);
+      setProjects(await idbListProjects());
+    }
+    if (activeId === id) {
+      setActiveId(null); setRawRows([]); setBackendOverview(null); setAnalyses([]);
+    }
+    notify("Project deleted.", "info");
+  }
+
+  async function handleFileSelect(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setPendingFile(file);
+    setExcelSheets([]);
+    setSelectedSheet("");
+    try {
+      const ext = file.name.split(".").pop().toLowerCase();
+      if (ext === "xlsx" || ext === "xls") {
+        if (backendOnline) {
+          const res = await api.listExcelSheets(file);
+          setExcelSheets(res.sheets || []);
+          setSelectedSheet(res.sheets?.[0] || "");
+        } else {
+          const meta = await parseWorkbookMeta(file);
+          setExcelSheets(meta.sheets);
+          setSelectedSheet(meta.sheets[0] || "");
+        }
+        notify("Excel workbook detected — choose a sheet then click Import Dataset.", "info");
+      } else {
+        await performImport(file, null);
+      }
+    } catch (err) {
+      notify(err.message, "error");
+    }
+  }
+
+  async function performImport(fileToLoad = pendingFile, sheet = selectedSheet || null) {
+    if (!fileToLoad) return;
+    setBusy(true);
+    try {
+      let pid = activeId;
+      if (!pid) {
+        const autoName = fileToLoad.name.replace(/\.[^.]+$/, "");
+        if (backendOnline) {
+          const p = await api.createProject(autoName);
+          pid = p.id;
+          setProjects((await api.listProjects()).projects || []);
+        } else {
+          pid = crypto.randomUUID();
+          await idbSaveProject({ id: pid, name: autoName, rawRows: [], filename: "", steps: [], analyses: [] });
+          setProjects(await idbListProjects());
+        }
+        setActiveId(pid);
+      }
+
+      // Always parse client-side rows so SVG EDA plots work instantaneously
+      const meta = await parseWorkbookMeta(fileToLoad);
+      const parsedRows = extractSheetRows(meta.workbook, sheet || meta.sheets[0]);
+      setRawRows(parsedRows);
+      setFilename(fileToLoad.name);
+      setSteps([]);
+
+      if (backendOnline) {
+        await api.importDataset(pid, fileToLoad, sheet);
+        await refreshBackendOverview(pid);
+      } else {
+        const proj = { id: pid, name: projects.find((x) => x.id === pid)?.name || fileToLoad.name, rawRows: parsedRows, filename: fileToLoad.name, steps: [], analyses: [] };
+        await idbSaveProject(proj);
+        setProjects(await idbListProjects());
+      }
+      setPendingFile(null);
+      setExcelSheets([]);
+      setActiveTab("overview");
+      notify(`Imported ${parsedRows.length} rows from ${fileToLoad.name}${sheet ? ` [${sheet}]` : ""}.`, "success");
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function persistOffline(nextSteps = steps, nextAnalyses = analyses) {
+    if (backendOnline || !activeId) return;
+    const p = projects.find((x) => x.id === activeId);
+    if (!p) return;
+    const updated = { ...p, rawRows, filename, steps: nextSteps, analyses: nextAnalyses };
+    await idbSaveProject(updated);
+    setProjects(await idbListProjects());
+  }
+
+  async function handleAddCleaningStep() {
+    if (!activeId) return notify("Import a dataset first.", "error");
+    const step = { op: cleanOp, column: cleanOp === "drop_duplicates" || cleanOp === "listwise_delete" ? null : cleanCol, params: {} };
+    if (cleanOp === "standardize_case") step.params.case = cleanParamA || "title";
+    if (cleanOp === "impute") {
+      step.params.strategy = cleanParamA || "median";
+      if (step.params.strategy === "constant") step.params.value = cleanParamB;
+    }
+    if (cleanOp === "filter_range") {
+      if (cleanParamA !== "") step.params.min = Number(cleanParamA);
+      if (cleanParamB !== "") step.params.max = Number(cleanParamB);
+    }
+    if (cleanOp === "transform") {
+      step.params.method = cleanParamA || "log1p";
+      if (cleanParamB) step.params.new_column = cleanParamB;
+    }
+    setBusy(true);
+    try {
+      const next = [...steps, step];
+      setSteps(next);
+      if (backendOnline) {
+        await api.addCleaningStep(activeId, step);
+        await refreshBackendOverview(activeId);
+      } else {
+        await persistOffline(next, analyses);
+      }
+      notify(`Applied cleaning step: ${cleanOp}`, "success");
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleUndoStep() {
+    if (!steps.length) return;
+    setBusy(true);
+    try {
+      const next = steps.slice(0, -1);
+      setSteps(next);
+      if (backendOnline) {
+        await api.undoCleaningStep(activeId);
+        await refreshBackendOverview(activeId);
+      } else {
+        await persistOffline(next, analyses);
+      }
+      notify("Reverted last cleaning step.", "info");
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResetPipeline() {
+    setBusy(true);
+    try {
+      setSteps([]);
+      if (backendOnline) {
+        await api.resetCleaning(activeId);
+        await refreshBackendOverview(activeId);
+      } else {
+        await persistOffline([], analyses);
+      }
+      notify("Reset working dataset to original immutable raw upload.", "info");
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRunMice() {
+    if (!backendOnline) return notify("MICE IterativeImputer requires the FastAPI/scikit-learn backend.", "error");
+    setBusy(true);
+    try {
+      const res = await api.runMice(activeId);
+      setMiceResult(res);
+      notify(`MICE completed: ${res.cells_imputed} missing cell(s) imputed (preview).`, "success");
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRunTest() {
+    if (!activeId) return notify("Import a dataset first.", "error");
+    const p = {};
+    if (["descriptive", "normality"].includes(testType)) p.column = statParams.column || cols[0];
+    if (["welch_t", "student_t", "mann_whitney", "anova", "kruskal"].includes(testType)) {
+      p.outcome = statParams.outcome || numericCols[0];
+      p.group = statParams.group || cols[0];
+      if (testType === "mann_whitney") p.continuity = !!statParams.continuity;
+    }
+    if (["paired_t", "wilcoxon"].includes(testType)) {
+      p.before = statParams.before || numericCols[0];
+      p.after = statParams.after || numericCols[1] || numericCols[0];
+      if (testType === "wilcoxon") p.continuity = !!statParams.continuity;
+    }
+    if (testType === "chi_square") {
+      p.row = statParams.row || cols[0];
+      p.col = statParams.col || cols[1] || cols[0];
+      p.yates = !!statParams.yates;
+    }
+    if (testType === "correlation") {
+      p.x = statParams.x || numericCols[0];
+      p.y = statParams.y || numericCols[1] || numericCols[0];
+      p.method = statParams.method || "pearson";
+    }
+    if (["ols", "logit"].includes(testType)) {
+      p.outcome = statParams.outcome || numericCols[0];
+      p.predictors = statParams.predictors.length ? statParams.predictors : numericCols.slice(0, 2);
+    }
+    if (["fisher", "epi_2x2"].includes(testType)) {
+      Object.assign(p, { a: +statParams.a, b: +statParams.b, c: +statParams.c, d: +statParams.d });
+    }
+    if (testType === "diagnostic_2x2") {
+      Object.assign(p, { tp: +statParams.tp, fp: +statParams.fp, fn: +statParams.fn, tn: +statParams.tn });
+    }
+    if (testType === "roc") {
+      p.score = statParams.score || numericCols[0];
+      p.target = statParams.target || cols[0];
+    }
+    if (testType === "kaplan_meier") {
+      p.time = statParams.time || numericCols[0];
+      p.event = statParams.event || numericCols[1] || cols[0];
+      p.group = statParams.group || null;
+    }
+    if (testType === "cox_ph") {
+      p.time = statParams.time || numericCols[0];
+      p.event = statParams.event || numericCols[1] || cols[0];
+      p.predictors = statParams.predictors?.length ? statParams.predictors : numericCols.filter((c) => c !== p.time && c !== p.event).slice(0, 2);
+      p.ties = statParams.ties || "breslow";
+    }
+
+    setBusy(true);
+    try {
+      let res;
+      if (backendOnline) {
+        res = await api.runStats(activeId, testType, p);
+        const an = await api.listAnalyses(activeId);
+        setAnalyses(an.analyses || []);
+      } else {
+        res = runOfflineStatTest(workingRows, testType, p);
+        const next = [...analyses, { test_type: testType, params: p, result: res }];
+        setAnalyses(next);
+        await persistOffline(steps, next);
+      }
+      setLatestResult(res);
+      notify(`Executed ${res.test_name || testType}.`, "success");
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleFdrAdjust() {
+    const pList = analyses.map((a) => a.result?.p_value ?? a.result?.f_p_value ?? a.result?.llr_p_value).filter((v) => typeof v === "number");
+    if (!pList.length) return notify("No p-values recorded yet.", "error");
+    if (backendOnline) {
+      setFdrResult(await api.adjustPvalues(pList, "fdr_bh"));
+    } else {
+      const adj = benjaminiHochberg(pList);
+      setFdrResult({ method: "fdr_bh", raw_pvalues: pList, adjusted_pvalues: adj.map((x) => +x.toFixed(8)), reject_alpha05: adj.map((x) => x < 0.05) });
+    }
+  }
+
+  async function handleAskAI(e) {
+    e.preventDefault();
+    if (!aiQuestion.trim() || !activeId) return;
+    if (useExtAi && !userConsent) {
+      return notify("Explicit consent is required before sending aggregated summaries to an external LLM.", "error");
+    }
+    setBusy(true);
+    try {
+      const res = backendOnline
+        ? await api.askAI(activeId, aiQuestion, useExtAi, userConsent)
+        : offlineAIInterpret(aiQuestion, profile, quality, analyses);
+      setAiHistory((h) => [...h, { q: aiQuestion, ...res }]);
+      setAiQuestion("");
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleLoadCode(lang = codeLang) {
+    setCodeLang(lang);
+    if (!activeId) return;
+    try {
+      if (backendOnline) {
+        setCodeText(await api.getCodegen(activeId, lang));
+      } else {
+        setCodeText(lang === "python" ? buildClientPythonCode(filename, steps, analyses) : "# Full R codegen requires connecting the FastAPI backend.");
+      }
+    } catch (err) {
+      notify(err.message, "error");
+    }
+  }
+
+  const gradeBadge = (g) => {
+    const cls = g === "Excellent" ? "bg-emerald-100 text-emerald-800" : g === "Good" ? "bg-blue-100 text-blue-800" : g === "Fair" ? "bg-amber-100 text-amber-800" : "bg-red-100 text-red-800";
+    return <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${cls}`}>{g}</span>;
+  };
+
+  return (
+    <div className="min-h-screen flex bg-slate-50 text-slate-900">
+      {/* Sidebar: off-canvas below md, fixed column from md up */}
+      {navOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-slate-900/50 md:hidden"
+          onClick={() => setNavOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 w-64 shrink-0 bg-brand-900 text-slate-100 flex flex-col transform transition-transform duration-200 md:static md:z-auto md:translate-x-0 ${
+          navOpen ? "translate-x-0" : "-translate-x-full"
+        }`}
+      >
+        <div className="p-4 border-b border-white/10">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-5 h-5 text-blue-400" />
+            <span className="font-bold tracking-tight text-base">Data Analysis Studio</span>
+            <button
+              type="button"
+              onClick={() => setNavOpen(false)}
+              className="md:hidden ml-auto p-1.5 rounded text-slate-300 hover:bg-white/10"
+              aria-label="Close menu"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <p className="text-[11px] text-slate-300 mt-0.5">v2.0 · Validated Biostats Suite</p>
+          <div className="mt-3 inline-flex items-center gap-1.5 text-[11px] px-2 py-0.5 rounded-full bg-white/10">
+            {backendOnline ? <Wifi className="w-3 h-3 text-emerald-400" /> : <WifiOff className="w-3 h-3 text-amber-300" />}
+            {backendOnline ? "SciPy / FastAPI Connected" : "Offline Browser Mode"}
+          </div>
+        </div>
+
+        {/* Navigation */}
+        <nav className="p-2 space-y-0.5 border-b border-white/10">
+          {TABS.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              onClick={() => {
+                setActiveTab(id);
+                setNavOpen(false);
+                if (id === "code" && activeId) handleLoadCode(codeLang);
+              }}
+              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition ${
+                activeTab === id ? "bg-blue-600 text-white font-medium" : "text-slate-300 hover:bg-white/10 hover:text-white"
+              }`}
+            >
+              <Icon className="w-4 h-4" />
+              {label}
+            </button>
+          ))}
+        </nav>
+
+        {/* Project Manager */}
+        <div className="p-3 flex-1 overflow-y-auto">
+          <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold mb-2">Projects</div>
+          <form onSubmit={handleCreateProject} className="flex gap-1.5 mb-2">
+            <input
+              value={newProjName}
+              onChange={(e) => setNewProjName(e.target.value)}
+              placeholder="New project..."
+              className="flex-1 min-w-0 bg-white/10 border border-white/15 rounded px-2 py-1 text-xs placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-blue-400"
+            />
+            <button type="submit" className="p-1.5 bg-blue-600 hover:bg-blue-500 rounded" title="Create project">
+              <FolderPlus className="w-3.5 h-3.5" />
+            </button>
+          </form>
+          <div className="space-y-1">
+            {projects.map((p) => (
+              <div
+                key={p.id}
+                className={`group flex items-center justify-between px-2.5 py-1.5 rounded text-xs cursor-pointer ${
+                  activeId === p.id ? "bg-white/15 text-white font-medium" : "text-slate-300 hover:bg-white/5"
+                }`}
+                onClick={() => { setNavOpen(false); handleSelectProject(p); }}
+              >
+                <span className="truncate">{p.name}</span>
+                <button
+                  onClick={(e) => { e.stopPropagation(); handleDeleteProject(p.id); }}
+                  className="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-red-400"
+                  title="Delete project"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+            {!projects.length && <p className="text-xs text-slate-400 italic">No projects yet. Upload a file to begin.</p>}
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <main className="flex-1 min-w-0 overflow-y-auto">
+        <header className="bg-white border-b border-slate-200 px-4 md:px-6 py-3 flex items-center justify-between gap-3 sticky top-0 z-10">
+          <button
+            type="button"
+            onClick={() => setNavOpen(true)}
+            className="md:hidden -ml-1 p-2 -my-1 rounded-lg text-slate-700 hover:bg-slate-100"
+            aria-label="Open menu"
+          >
+            <Menu className="w-5 h-5" />
+          </button>
+          <div className="min-w-0 flex-1">
+            <h1 className="font-semibold text-slate-900 truncate">
+              {TABS.find((t) => t.id === activeTab)?.label}
+            </h1>
+            {filename && (
+              <p className="text-xs text-slate-500">
+                Active dataset: <span className="font-mono">{filename}</span>
+                {profile ? ` · ${profile.n_rows.toLocaleString()} rows × ${profile.n_cols} cols` : ""}
+              </p>
+            )}
+          </div>
+          {quality && (
+            <div className="flex items-center gap-2 text-xs">
+              <span className="text-slate-500">Data Quality:</span>
+              <span className="font-bold text-slate-900">{quality.score}/100</span>
+              {gradeBadge(quality.grade)}
+            </div>
+          )}
+        </header>
+
+        {statusMsg.text && (
+          <div className={`mx-4 md:mx-6 mt-4 px-4 py-2.5 rounded-lg text-sm flex items-center gap-2 ${
+            statusMsg.type === "error" ? "bg-red-50 text-red-700 border border-red-200" :
+            statusMsg.type === "success" ? "bg-emerald-50 text-emerald-700 border border-emerald-200" :
+            "bg-blue-50 text-blue-700 border border-blue-200"
+          }`}>
+            {statusMsg.type === "error" ? <AlertTriangle className="w-4 h-4 shrink-0" /> : <CheckCircle2 className="w-4 h-4 shrink-0" />}
+            <span>{statusMsg.text}</span>
+          </div>
+        )}
+
+        <div className="p-4 md:p-6 max-w-6xl space-y-6">
+          {/* STAGE 1: IMPORT */}
+          {activeTab === "import" && (
+            <section className="bg-white rounded-xl border border-slate-200 p-8 text-center shadow-sm">
+              <FileSpreadsheet className="w-12 h-12 mx-auto text-blue-600 mb-3" />
+              <h2 className="text-xl font-bold text-slate-900">Import Dataset</h2>
+              <p className="text-sm text-slate-500 mt-1 max-w-lg mx-auto">
+                Supports CSV, TSV, and multi-sheet Excel workbooks (.xlsx, .xls). Original raw data stays immutable; all cleaning runs on a reproducible working copy.
+              </p>
+              <label className="mt-6 inline-flex items-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium cursor-pointer shadow-sm">
+                <Upload className="w-4 h-4" />
+                Choose Dataset File
+                <input type="file" accept=".csv,.tsv,.xlsx,.xls" className="hidden" onChange={handleFileSelect} />
+              </label>
+
+              {excelSheets.length > 0 && (
+                <div className="mt-6 max-w-md mx-auto bg-slate-50 border border-slate-200 rounded-lg p-4 text-left space-y-3">
+                  <div className="text-xs font-semibold text-slate-700">Select Excel Worksheet</div>
+                  <select
+                    value={selectedSheet}
+                    onChange={(e) => setSelectedSheet(e.target.value)}
+                    className="w-full border border-slate-300 rounded px-3 py-2 text-sm"
+                  >
+                    {excelSheets.map((s) => <option key={s} value={s}>{s}</option>)}
+                  </select>
+                  <button
+                    onClick={() => performImport(pendingFile, selectedSheet)}
+                    disabled={busy}
+                    className="w-full py-2 bg-brand-900 hover:bg-slate-800 text-white rounded text-sm font-medium"
+                  >
+                    {busy ? "Importing..." : `Import Sheet "${selectedSheet}"`}
+                  </button>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* STAGE 2: INSPECT & QUALITY */}
+          {activeTab === "overview" && profile && quality && (
+            <div className="space-y-6">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                {[
+                  { label: "Observations", val: profile.n_rows.toLocaleString() },
+                  { label: "Variables", val: profile.n_cols },
+                  { label: "Missing Cells", val: `${profile.total_missing_cells} (${profile.missing_pct}%)` },
+                  { label: "Exact Duplicates", val: profile.duplicate_rows },
+                ].map((k) => (
+                  <div key={k.label} className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+                    <div className="text-xs text-slate-500">{k.label}</div>
+                    <div className="text-2xl font-bold text-slate-900 mt-1">{k.val}</div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+                <div className="flex items-center justify-between mb-3">
+                  <h3 className="font-semibold text-slate-900">Quality Audit Findings ({quality.issues_count})</h3>
+                  {gradeBadge(quality.grade)}
+                </div>
+                {quality.issues.length === 0 ? (
+                  <p className="text-sm text-emerald-700">No data quality issues detected.</p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-left">
+                      <thead className="bg-slate-50 text-slate-600 uppercase">
+                        <tr><th className="p-2">Severity</th><th className="p-2">Issue</th><th className="p-2">Column</th><th className="p-2">Count</th><th className="p-2">Recommendation</th></tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {quality.issues.map((it, i) => (
+                          <tr key={i}>
+                            <td className="p-2 font-semibold">{it.severity}</td>
+                            <td className="p-2">{it.issue_type}</td>
+                            <td className="p-2 font-mono">{it.column}</td>
+                            <td className="p-2">{it.affected_count}</td>
+                            <td className="p-2 text-slate-600">{it.recommended_action}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+                <h3 className="font-semibold text-slate-900 mb-3">Schema & Variable Profile</h3>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-slate-50 text-slate-600 uppercase">
+                      <tr><th className="p-2">Variable</th><th className="p-2">Inferred Type</th><th className="p-2">Non-Null</th><th className="p-2">Missing</th><th className="p-2">Unique</th></tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {profile.columns.map((c) => (
+                        <tr key={c.name}>
+                          <td className="p-2 font-mono font-medium">{c.name}</td>
+                          <td className="p-2"><span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700">{c.type}</span></td>
+                          <td className="p-2">{c.non_null}</td>
+                          <td className="p-2">{c.missing} ({c.missing_pct}%)</td>
+                          <td className="p-2">{c.unique}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* STAGE 3: CLEANING PIPELINE */}
+          {activeTab === "clean" && profile && (
+            <div className="space-y-5">
+              <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                <h3 className="font-semibold text-slate-900">Add Reproducible Cleaning Step</h3>
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                  <select value={cleanOp} onChange={(e) => setCleanOp(e.target.value)} className="border border-slate-300 rounded-lg px-3 py-2 text-sm">
+                    <option value="drop_duplicates">Drop Exact Duplicates</option>
+                    <option value="trim_whitespace">Trim Whitespace</option>
+                    <option value="standardize_case">Standardize Casing</option>
+                    <option value="impute">Impute / Drop Missing</option>
+                    <option value="filter_range">Filter Numeric Range</option>
+                    <option value="drop_column">Drop Column</option>
+                    <option value="listwise_delete">Listwise Delete Missing</option>
+                    <option value="transform">Transform (log1p / sqrt / zscore)</option>
+                  </select>
+                  {!["drop_duplicates", "listwise_delete"].includes(cleanOp) && (
+                    <select value={cleanCol} onChange={(e) => setCleanCol(e.target.value)} className="border border-slate-300 rounded-lg px-3 py-2 text-sm">
+                      {cols.map((c) => <option key={c} value={c}>{c}</option>)}
+                    </select>
+                  )}
+                  {["standardize_case", "impute", "transform", "filter_range"].includes(cleanOp) && (
+                    <input
+                      value={cleanParamA}
+                      onChange={(e) => setCleanParamA(e.target.value)}
+                      placeholder={cleanOp === "filter_range" ? "Min value" : cleanOp === "impute" ? "median|mean|mode|constant|drop_rows" : cleanOp === "transform" ? "log1p|sqrt|zscore|minmax" : "title|lower|upper"}
+                      className="border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                    />
+                  )}
+                  {["filter_range", "impute", "transform"].includes(cleanOp) && (
+                    <input
+                      value={cleanParamB}
+                      onChange={(e) => setCleanParamB(e.target.value)}
+                      placeholder={cleanOp === "filter_range" ? "Max value" : cleanOp === "impute" ? "Constant value (optional)" : "New column name"}
+                      className="border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                    />
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button onClick={handleAddCleaningStep} disabled={busy} className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium">
+                    Apply Step
+                  </button>
+                  <button onClick={handleUndoStep} disabled={busy || !steps.length} className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-lg text-sm">
+                    <Undo2 className="w-4 h-4" /> Undo Last
+                  </button>
+                  <button onClick={handleResetPipeline} disabled={busy || !steps.length} className="inline-flex items-center gap-1.5 px-3 py-2 bg-red-50 hover:bg-red-100 text-red-700 disabled:opacity-40 rounded-lg text-sm">
+                    <RefreshCw className="w-4 h-4" /> Reset to Raw
+                  </button>
+                </div>
+              </div>
+
+              <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+                <h3 className="font-semibold text-slate-900 mb-3">Transformation History ({steps.length})</h3>
+                {!steps.length ? (
+                  <p className="text-sm text-slate-400">No steps applied yet. Raw upload remains untouched.</p>
+                ) : (
+                  <ol className="space-y-2 text-sm">
+                    {steps.map((s, i) => (
+                      <li key={i} className="flex items-center justify-between bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+                        <span><b>#{i + 1}</b> · <span className="font-mono">{s.op}</span>{s.column ? ` on "${s.column}"` : ""} {Object.keys(s.params || {}).length ? JSON.stringify(s.params) : ""}</span>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* STAGE 4: MISSING DATA */}
+          {activeTab === "missing" && profile && (
+            <div className="space-y-5">
+              <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+                <div className="flex items-center justify-between mb-3">
+                  <div>
+                    <h3 className="font-semibold text-slate-900">Missingness Breakdown</h3>
+                    <p className="text-xs text-slate-500">Overall: {profile.missing_pct}% ({profile.total_missing_cells} missing cells)</p>
+                  </div>
+                  <button onClick={handleRunMice} disabled={busy || !backendOnline} className="px-3 py-1.5 bg-brand-900 hover:bg-slate-800 disabled:opacity-40 text-white rounded-lg text-xs font-medium">
+                    Run MICE Imputation Preview [Backend]
+                  </button>
+                </div>
+                <div className="space-y-2">
+                  {profile.columns.filter((c) => c.missing > 0).map((c) => (
+                    <div key={c.name} className="flex items-center gap-3 text-xs">
+                      <span className="w-36 font-mono text-right truncate">{c.name}</span>
+                      <div className="flex-1 bg-slate-100 h-4 rounded overflow-hidden">
+                        <div className="bg-amber-500 h-full" style={{ width: `${Math.min(100, c.missing_pct)}%` }} />
+                      </div>
+                      <span className="w-24 font-mono">{c.missing} ({c.missing_pct}%)</span>
+                    </div>
+                  ))}
+                  {profile.total_missing_cells === 0 && <p className="text-sm text-emerald-700">Zero missing values in current working dataset.</p>}
+                </div>
+              </div>
+
+              {backendOverview?.missing?.littles_mcar && (
+                <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+                  <h3 className="font-semibold text-slate-900 mb-1">Little&apos;s MCAR Test</h3>
+                  {backendOverview.missing.littles_mcar.performed ? (
+                    <p className="text-sm text-slate-700">
+                      chi² = <b>{backendOverview.missing.littles_mcar.chi_square}</b>, df = {backendOverview.missing.littles_mcar.df}, p = <b>{backendOverview.missing.littles_mcar.p_value}</b> — {backendOverview.missing.littles_mcar.interpretation}
+                    </p>
+                  ) : (
+                    <p className="text-sm text-slate-500">Not executed: {backendOverview.missing.littles_mcar.reason}</p>
+                  )}
+                </div>
+              )}
+
+              {miceResult && (
+                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 text-sm text-emerald-900">
+                  MICE IterativeImputer preview: reduced missing cells from <b>{miceResult.missing_before}</b> to <b>{miceResult.missing_after}</b> ({miceResult.cells_imputed} imputed).
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* STAGE 5: EDA & PLOTS */}
+          {activeTab === "eda" && workingRows.length > 0 && (
+            <div className="space-y-6">
+              <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+                <div className="flex items-center justify-between mb-3">
+                  <h3 className="font-semibold text-slate-900">Distribution Explorer</h3>
+                  <select value={edaCol} onChange={(e) => setEdaCol(e.target.value)} className="border border-slate-300 rounded px-2.5 py-1 text-sm">
+                    {cols.map((c) => <option key={c} value={c}>{c}</option>)}
+                  </select>
+                </div>
+                {numericCols.includes(edaCol) ? (
+                  <HistogramChart rows={workingRows} column={edaCol} />
+                ) : (
+                  <BarCountChart rows={workingRows} column={edaCol} />
+                )}
+              </div>
+
+              {numericCols.length >= 2 && (
+                <>
+                  <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                      <h3 className="font-semibold text-slate-900">Scatter Plot</h3>
+                      <div className="flex gap-2 text-xs">
+                        <select value={scatterX} onChange={(e) => setScatterX(e.target.value)} className="border border-slate-300 rounded px-2 py-1">{numericCols.map((c) => <option key={c} value={c}>X: {c}</option>)}</select>
+                        <select value={scatterY} onChange={(e) => setScatterY(e.target.value)} className="border border-slate-300 rounded px-2 py-1">{numericCols.map((c) => <option key={c} value={c}>Y: {c}</option>)}</select>
+                        <select value={scatterG} onChange={(e) => setScatterG(e.target.value)} className="border border-slate-300 rounded px-2 py-1">
+                          <option value="">No Grouping</option>
+                          {cols.map((c) => <option key={c} value={c}>Color: {c}</option>)}
+                        </select>
+                      </div>
+                    </div>
+                    <ScatterPlot rows={workingRows} xCol={scatterX} yCol={scatterY} colorCol={scatterG || null} />
+                  </div>
+
+                  <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+                    <h3 className="font-semibold text-slate-900 mb-3">Pearson Correlation Heatmap</h3>
+                    <CorrelationHeatmap rows={workingRows} numericCols={numericCols} />
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* STAGE 6: STATISTICAL TESTING */}
+          {activeTab === "stats" && profile && (
+            <div className="space-y-5">
+              <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                <h3 className="font-semibold text-slate-900">Run Validated Statistical Procedure</h3>
+                <select value={testType} onChange={(e) => setTestType(e.target.value)} className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm">
+                  {TEST_OPTIONS.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
+                </select>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-sm">
+                  {["descriptive", "normality"].includes(testType) && (
+                    <select value={statParams.column} onChange={(e) => setStatParams({ ...statParams, column: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                      {cols.map((c) => <option key={c} value={c}>Column: {c}</option>)}
+                    </select>
+                  )}
+                  {["welch_t", "student_t", "mann_whitney", "anova", "kruskal"].includes(testType) && (
+                    <>
+                      <select value={statParams.outcome} onChange={(e) => setStatParams({ ...statParams, outcome: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                        {numericCols.map((c) => <option key={c} value={c}>Outcome: {c}</option>)}
+                      </select>
+                      <select value={statParams.group} onChange={(e) => setStatParams({ ...statParams, group: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                        {cols.map((c) => <option key={c} value={c}>Group: {c}</option>)}
+                      </select>
+                    </>
+                  )}
+                  {["paired_t", "wilcoxon"].includes(testType) && (
+                    <>
+                      <select value={statParams.before} onChange={(e) => setStatParams({ ...statParams, before: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                        {numericCols.map((c) => <option key={c} value={c}>Before: {c}</option>)}
+                      </select>
+                      <select value={statParams.after} onChange={(e) => setStatParams({ ...statParams, after: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                        {numericCols.map((c) => <option key={c} value={c}>After: {c}</option>)}
+                      </select>
+                    </>
+                  )}
+                  {testType === "chi_square" && (
+                    <>
+                      <select value={statParams.row} onChange={(e) => setStatParams({ ...statParams, row: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                        {cols.map((c) => <option key={c} value={c}>Row: {c}</option>)}
+                      </select>
+                      <select value={statParams.col} onChange={(e) => setStatParams({ ...statParams, col: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                        {cols.map((c) => <option key={c} value={c}>Col: {c}</option>)}
+                      </select>
+                    </>
+                  )}
+                  {testType === "correlation" && (
+                    <>
+                      <select value={statParams.x} onChange={(e) => setStatParams({ ...statParams, x: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                        {numericCols.map((c) => <option key={c} value={c}>X: {c}</option>)}
+                      </select>
+                      <select value={statParams.y} onChange={(e) => setStatParams({ ...statParams, y: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                        {numericCols.map((c) => <option key={c} value={c}>Y: {c}</option>)}
+                      </select>
+                      <select value={statParams.method} onChange={(e) => setStatParams({ ...statParams, method: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                        <option value="pearson">Pearson r</option>
+                        <option value="spearman">Spearman rho</option>
+                        <option value="kendall">Kendall tau-b</option>
+                      </select>
+                    </>
+                  )}
+                  {["fisher", "epi_2x2"].includes(testType) && (
+                    ["a", "b", "c", "d"].map((k) => (
+                      <input key={k} type="number" min="0" value={statParams[k]} onChange={(e) => setStatParams({ ...statParams, [k]: e.target.value })} placeholder={k.toUpperCase()} className="border border-slate-300 rounded px-3 py-2" />
+                    ))
+                  )}
+                  {testType === "diagnostic_2x2" && (
+                    ["tp", "fp", "fn", "tn"].map((k) => (
+                      <input key={k} type="number" min="0" value={statParams[k]} onChange={(e) => setStatParams({ ...statParams, [k]: e.target.value })} placeholder={k.toUpperCase()} className="border border-slate-300 rounded px-3 py-2" />
+                    ))
+                  )}
+                  {testType === "roc" && (
+                    <>
+                      <select value={statParams.score} onChange={(e) => setStatParams({ ...statParams, score: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                        {numericCols.map((c) => <option key={c} value={c}>Score: {c}</option>)}
+                      </select>
+                      <select value={statParams.target} onChange={(e) => setStatParams({ ...statParams, target: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                        {cols.map((c) => <option key={c} value={c}>Binary Target: {c}</option>)}
+                      </select>
+                    </>
+                  )}
+                  {testType === "kaplan_meier" && (
+                    <>
+                      <select value={statParams.time} onChange={(e) => setStatParams({ ...statParams, time: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                        {numericCols.map((c) => <option key={c} value={c}>Time: {c}</option>)}
+                      </select>
+                      <select value={statParams.event} onChange={(e) => setStatParams({ ...statParams, event: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                        {cols.map((c) => <option key={c} value={c}>Event (0/1): {c}</option>)}
+                      </select>
+                      <select value={statParams.group} onChange={(e) => setStatParams({ ...statParams, group: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                        <option value="">Overall (No Group)</option>
+                        {cols.map((c) => <option key={c} value={c}>Group: {c}</option>)}
+                      </select>
+                    </>
+                  )}
+                  {testType === "cox_ph" && (
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap gap-2">
+                        <select value={statParams.time} onChange={(e) => setStatParams({ ...statParams, time: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                          {numericCols.map((c) => <option key={c} value={c}>Time: {c}</option>)}
+                        </select>
+                        <select value={statParams.event} onChange={(e) => setStatParams({ ...statParams, event: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                          {cols.map((c) => <option key={c} value={c}>Event (0/1): {c}</option>)}
+                        </select>
+                        <select value={statParams.ties || "breslow"} onChange={(e) => setStatParams({ ...statParams, ties: e.target.value })} className="border border-slate-300 rounded px-3 py-2">
+                          <option value="breslow">Ties: Breslow</option>
+                          <option value="efron">Ties: Efron</option>
+                        </select>
+                      </div>
+                      <div className="text-xs text-slate-600">Covariates (adjusted hazard ratios):</div>
+                      <div className="flex flex-wrap gap-2">
+                        {cols.filter((c) => c !== statParams.time && c !== statParams.event).map((c) => {
+                          const checked = (statParams.predictors || []).includes(c);
+                          return (
+                            <button
+                              key={c}
+                              type="button"
+                              onClick={() => setStatParams({
+                                ...statParams,
+                                predictors: checked ? statParams.predictors.filter((x) => x !== c) : [...(statParams.predictors || []), c],
+                              })}
+                              className={`px-2.5 py-1 rounded border text-xs ${checked ? "bg-blue-600 text-white border-blue-600" : "bg-slate-50 border-slate-300 text-slate-700"}`}
+                            >
+                              {c}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {["ols", "logit"].includes(testType) && (
+                  <div className="space-y-2 text-xs">
+                    <select value={statParams.outcome} onChange={(e) => setStatParams({ ...statParams, outcome: e.target.value })} className="border border-slate-300 rounded px-3 py-2 text-sm">
+                      {cols.map((c) => <option key={c} value={c}>Outcome: {c}</option>)}
+                    </select>
+                    <div className="flex flex-wrap gap-2 mt-1">
+                      {cols.filter((c) => c !== statParams.outcome).map((c) => {
+                        const checked = statParams.predictors.includes(c);
+                        return (
+                          <button
+                            key={c}
+                            type="button"
+                            onClick={() => setStatParams({
+                              ...statParams,
+                              predictors: checked ? statParams.predictors.filter((x) => x !== c) : [...statParams.predictors, c],
+                            })}
+                            className={`px-2.5 py-1 rounded border ${checked ? "bg-blue-600 text-white border-blue-600" : "bg-slate-50 border-slate-300 text-slate-700"}`}
+                          >
+                            {c}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex gap-2">
+                  <button onClick={handleRunTest} disabled={busy} className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium">
+                    Run Analysis
+                  </button>
+                  <button onClick={handleFdrAdjust} className="px-3 py-2 bg-slate-100 hover:bg-slate-200 rounded-lg text-sm">
+                    Adjust Recorded p-values (BH-FDR)
+                  </button>
+                </div>
+              </div>
+
+              {latestResult && (
+                <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+                  <h3 className="font-semibold text-slate-900 mb-2">{latestResult.test_name || "Analysis Output"}</h3>
+                  {String(latestResult.test_name || "").includes("Cox") ? (
+                    <CoxResultTable result={latestResult} />
+                  ) : (
+                    <pre className="bg-slate-900 text-slate-100 rounded-lg p-4 text-xs overflow-x-auto max-h-80">{JSON.stringify(latestResult, null, 2)}</pre>
+                  )}
+                </div>
+              )}
+
+              {fdrResult && (
+                <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 text-xs">
+                  <b>Benjamini-Hochberg FDR Adjustment:</b>
+                  <pre className="mt-1 overflow-x-auto">{JSON.stringify(fdrResult, null, 2)}</pre>
+                </div>
+              )}
+
+              <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+                <h3 className="font-semibold text-slate-900 mb-2">Session Analysis Log ({analyses.length})</h3>
+                {!analyses.length ? (
+                  <p className="text-sm text-slate-400">No tests recorded yet.</p>
+                ) : (
+                  <ul className="divide-y divide-slate-100 text-xs">
+                    {analyses.map((a, i) => (
+                      <li key={i} className="py-2 flex items-center justify-between">
+                        <span><b>{a.result?.test_name || a.test_type}</b> · p = {a.result?.p_value ?? a.result?.f_p_value ?? a.result?.llr_p_value ?? "N/A"}</span>
+                        <span className="text-slate-400 font-mono">{a.result?.validation_status || ""}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* STAGE 7: AI ANALYST */}
+          {activeTab === "ai" && (
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <h3 className="font-semibold text-slate-900 flex items-center gap-2"><ShieldCheck className="w-5 h-5 text-emerald-600" /> AI Data Analyst (Privacy-First)</h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Default mode runs 100% locally with deterministic Python/JS narration. External Gemini calls send aggregated summaries only and require explicit consent.
+                  </p>
+                </div>
+              </div>
+              <form onSubmit={handleAskAI} className="space-y-3">
+                <textarea
+                  value={aiQuestion}
+                  onChange={(e) => setAiQuestion(e.target.value)}
+                  rows={2}
+                  placeholder="Ask about data quality, missingness mechanisms, or interpreting your completed test results..."
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+                {backendOnline && extAiReady && (
+                  <div className="flex flex-wrap gap-4 text-xs text-slate-600 bg-slate-50 p-3 rounded-lg border border-slate-200">
+                    <label className="inline-flex items-center gap-2">
+                      <input type="checkbox" checked={useExtAi} onChange={(e) => setUseExtAi(e.target.checked)} />
+                      Use server-side Gemini proxy
+                    </label>
+                    {useExtAi && (
+                      <label className="inline-flex items-center gap-2 text-amber-800 font-medium">
+                        <input type="checkbox" checked={userConsent} onChange={(e) => setUserConsent(e.target.checked)} />
+                        I consent to sending aggregated summary metrics (no raw rows).
+                      </label>
+                    )}
+                  </div>
+                )}
+                <button type="submit" disabled={busy || !activeId} className="px-4 py-2 bg-brand-900 hover:bg-slate-800 text-white rounded-lg text-sm font-medium">
+                  Interpret
+                </button>
+              </form>
+              <div className="space-y-3">
+                {aiHistory.map((m, i) => (
+                  <div key={i} className="border border-slate-200 rounded-lg p-3.5 text-sm space-y-1.5 bg-slate-50">
+                    <div className="font-semibold text-slate-900">Q: {m.q}</div>
+                    <div className="whitespace-pre-wrap text-slate-700">{m.answer}</div>
+                    <div className="text-[11px] text-slate-400">Mode: {m.mode} · External data sent: {String(m.external_data_sent)}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* STAGE 8: PYTHON / R CODEGEN */}
+          {activeTab === "code" && (
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+              <div className="flex items-center justify-between">
+                <div className="flex gap-2">
+                  <button onClick={() => handleLoadCode("python")} className={`px-3 py-1.5 rounded-lg text-sm font-medium ${codeLang === "python" ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-700"}`}>Python Script</button>
+                  <button onClick={() => handleLoadCode("r")} className={`px-3 py-1.5 rounded-lg text-sm font-medium ${codeLang === "r" ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-700"}`}>R Script</button>
+                </div>
+                <button
+                  onClick={() => downloadBlob(codeText, codeLang === "python" ? "analysis_pipeline.py" : "analysis_pipeline.R")}
+                  disabled={!codeText}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-brand-900 text-white rounded-lg text-xs font-medium disabled:opacity-40"
+                >
+                  <Download className="w-3.5 h-3.5" /> Download Script
+                </button>
+              </div>
+              <pre className="bg-slate-900 text-emerald-300 rounded-lg p-4 text-xs overflow-x-auto max-h-[520px] font-mono">{codeText || "Select a project and click Python or R to generate reproducible code."}</pre>
+            </div>
+          )}
+
+          {/* STAGE 9: REPORTS & EXPORT */}
+          {activeTab === "report" && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-3">
+                <FileText className="w-8 h-8 text-red-600" />
+                <h3 className="font-semibold text-slate-900">PDF Scientific Report</h3>
+                <p className="text-xs text-slate-500">ReportLab PDF with quality breakdown, missingness chart, correlation heatmap, descriptives, and test tables.</p>
+                {backendOnline && activeId ? (
+                  <a href={api.reportUrl(activeId, "pdf")} className="inline-flex items-center gap-1.5 px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg text-sm font-medium">
+                    <Download className="w-4 h-4" /> Download PDF
+                  </a>
+                ) : (
+                  <span className="text-xs text-amber-700 block">Requires connected FastAPI backend.</span>
+                )}
+              </div>
+
+              <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-3">
+                <FileText className="w-8 h-8 text-blue-700" />
+                <h3 className="font-semibold text-slate-900">Word (.docx) Report</h3>
+                <p className="text-xs text-slate-500">Editable manuscript-ready DOCX report generated by python-docx with embedded diagnostic charts.</p>
+                {backendOnline && activeId ? (
+                  <a href={api.reportUrl(activeId, "docx")} className="inline-flex items-center gap-1.5 px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white rounded-lg text-sm font-medium">
+                    <Download className="w-4 h-4" /> Download DOCX
+                  </a>
+                ) : (
+                  <span className="text-xs text-amber-700 block">Requires connected FastAPI backend.</span>
+                )}
+              </div>
+
+              <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-3">
+                <FileSpreadsheet className="w-8 h-8 text-emerald-600" />
+                <h3 className="font-semibold text-slate-900">Cleaned Dataset CSV</h3>
+                <p className="text-xs text-slate-500">Export the transformed working copy while preserving your immutable original upload.</p>
+                {backendOnline && activeId ? (
+                  <a href={api.exportCsvUrl(activeId)} className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-sm font-medium">
+                    <Download className="w-4 h-4" /> Download CSV
+                  </a>
+                ) : (
+                  <button
+                    onClick={() => downloadBlob(rowsToCsv(workingRows), "cleaned_dataset.csv", "text/csv")}
+                    disabled={!workingRows.length}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-sm font-medium disabled:opacity-40"
+                  >
+                    <Download className="w-4 h-4" /> Export Offline CSV
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {!profile && activeTab !== "import" && activeTab !== "ai" && activeTab !== "code" && activeTab !== "report" && (
+            <div className="bg-white rounded-xl border border-dashed border-slate-300 p-10 text-center text-sm text-slate-500">
+              No dataset loaded yet. Go to <b>Import</b> to upload a CSV, TSV, or Excel file.
+            </div>
+          )}
+        </div>
+      </main>
+    </div>
+  );
+}

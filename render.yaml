@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: data-analysis-studio
+    runtime: python
+    plan: free
+    region: frankfurt
+    branch: main
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    autoDeployTrigger: commit
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.10.12
+      - key: DAS_DB_PATH
+        value: /tmp/data_analysis_studio.db
+      - key: PYTHONUNBUFFERED
+        value: "1"

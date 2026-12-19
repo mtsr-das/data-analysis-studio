@@ -1,0 +1,17 @@
+# Data Analysis Studio - runtime dependencies for deployment
+# Pinned to the exact versions the v2.2 verification run used (Python 3.10.12).
+fastapi==0.162.5
+uvicorn[standard]==0.54.0
+python-multipart==0.0.32
+pandas==2.3.3
+numpy==2.2.6
+scipy==1.15.3
+statsmodels==0.15.0
+scikit-learn==1.7.2
+openpyxl==3.1.5
+xlrd==2.0.2
+matplotlib==3.10.9
+seaborn==0.13.2
+reportlab==3.6.8
+python-docx==1.2.0
+pydantic==2.14.4
