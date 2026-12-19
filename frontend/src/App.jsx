@@ -313,7 +313,11 @@ export default function App() {
   const localQuality = useMemo(() => (workingRows.length ? assessQualityOffline(workingRows) : null), [workingRows]);
 
   const profile = backendOnline && backendOverview ? backendOverview.profile : localProfile;
-  const quality = backendOnline && backendOverview ? backendOverview.quality : localQuality;
+  // One screen, one audit. With the backend up the findings come from the server
+  // or not at all: never fall back to the browser-side audit while the server
+  // answer is still on its way, because that shows a second set of findings with
+  // its own count and its own rules under the same heading.
+  const quality = backendOnline ? (backendOverview ? backendOverview.quality : null) : localQuality;
   const numericCols = useMemo(() => {
     const info = profile?.columns || [];
     const declared = info
@@ -942,7 +946,7 @@ export default function App() {
           )}
 
           {/* STAGE 2: INSPECT & QUALITY */}
-          {activeTab === "overview" && profile && quality && (
+          {activeTab === "overview" && profile && (
             <div className="space-y-6">
               <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                 {[
@@ -959,6 +963,13 @@ export default function App() {
               </div>
 
               <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+                {!quality ? (
+                  <>
+                    <h3 className="font-semibold text-slate-900">Quality Audit Findings</h3>
+                    <p className="text-sm text-slate-500 mt-2">Loading the quality audit from the server…</p>
+                  </>
+                ) : (
+                <>
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                   <h3 className="font-semibold text-slate-900">Quality Audit Findings ({quality.issues_count})</h3>
                   <div className="flex items-center gap-2 text-xs">
@@ -1000,6 +1011,8 @@ export default function App() {
                       </tbody>
                     </table>
                   </div>
+                )}
+                </>
                 )}
               </div>
 
