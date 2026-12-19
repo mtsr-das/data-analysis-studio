@@ -240,15 +240,14 @@ def descriptive_numeric(df: pd.DataFrame, column: str, alpha: float = 0.05) -> D
             if text_cells == 1
             else f"{text_cells} cells hold text instead of a number"
         )
+    total_cells = int(raw.shape[0])
     if not excluded_bits:
-        excluded_note = (
-            f"All {int(raw.shape[0])} cells hold a number, so nothing is left out of these figures."
-        )
+        excluded_note = f"All {total_cells} cells hold a number, so nothing is left out."
     else:
         excluded_note = (
             " and ".join(excluded_bits)
-            + f", so {'it is' if blank_cells + text_cells == 1 else 'they are'} not used in these figures. "
-            + f"The figures use the {n} cells that hold a number."
+            + f", so {'it is' if blank_cells + text_cells == 1 else 'they are'} left out; "
+            + f"the figures use {n} of {total_cells} cells."
         )
     mean = float(np.mean(vals))
     sd = float(np.std(vals, ddof=1)) if n > 1 else 0.0
