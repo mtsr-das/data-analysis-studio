@@ -219,9 +219,37 @@ def descriptive_numeric(df: pd.DataFrame, column: str, alpha: float = 0.05) -> D
     """Mean/SD/median/IQR/CI/skewness/kurtosis for one numeric variable."""
     _require_df(df)
     _require_column(df, column)
+    raw = df[column]
     s = _numeric_series(df, column)
     n = int(len(s))
     vals = s.to_numpy(dtype=float)
+    # Cells that are not in the figures: empty ones, and ones holding text
+    # where a number was expected. Both are reported in plain words so a
+    # reader does not take "missing": 0 as "nothing was left out".
+    as_text = raw.astype("string").fillna("").str.strip()
+    blank_cells = int((as_text == "").sum())
+    text_cells = int(((as_text != "") & pd.to_numeric(raw, errors="coerce").isna()).sum())
+    excluded_bits = []
+    if blank_cells:
+        excluded_bits.append(
+            f"{blank_cells} cell is empty" if blank_cells == 1 else f"{blank_cells} cells are empty"
+        )
+    if text_cells:
+        excluded_bits.append(
+            f"{text_cells} cell holds text instead of a number"
+            if text_cells == 1
+            else f"{text_cells} cells hold text instead of a number"
+        )
+    if not excluded_bits:
+        excluded_note = (
+            f"All {int(raw.shape[0])} cells hold a number, so nothing is left out of these figures."
+        )
+    else:
+        excluded_note = (
+            " and ".join(excluded_bits)
+            + f", so {'it is' if blank_cells + text_cells == 1 else 'they are'} not used in these figures. "
+            + f"The figures use the {n} cells that hold a number."
+        )
     mean = float(np.mean(vals))
     sd = float(np.std(vals, ddof=1)) if n > 1 else 0.0
     se = sd / math.sqrt(n) if n > 1 else 0.0
@@ -236,6 +264,9 @@ def descriptive_numeric(df: pd.DataFrame, column: str, alpha: float = 0.05) -> D
         "n": n,
         "n_total": int(df[column].shape[0]),
         "missing": int(df[column].isna().sum()),
+        "excluded_non_numeric": text_cells,
+        "blank_cells": blank_cells,
+        "excluded_note": excluded_note,
         "mean": _n(mean),
         "sd": _n(sd),
         "se": _n(se),
