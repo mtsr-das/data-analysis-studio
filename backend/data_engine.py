@@ -164,6 +164,11 @@ def classify_variable(series: pd.Series, col_name: str) -> str:
     if pd.api.types.is_datetime64_any_dtype(series):
         return "datetime"
 
+    # Row counters and keys are identifiers whatever their dtype: Sr No, ID, index, code
+    id_tokens = ("id", "uuid", "key", "code", "index", "no.", "no ", "number", "sr")
+    if unique_ratio >= 0.95 and n >= 10 and any(col_low.strip().startswith(t) or col_low.strip().endswith(t) or f" {t}" in f" {col_low}" for t in id_tokens):
+        return "identifier"
+
     # Binary check first
     if unique_vals == 2:
         return "binary"
@@ -189,6 +194,14 @@ def classify_variable(series: pd.Series, col_name: str) -> str:
         return "identifier"
     if unique_ratio >= 0.98 and n >= 20:
         return "identifier"
+
+    # A text column that is almost all numbers is a number column with a few bad
+    # cells (an amount column containing "undisclosed", for example).
+    numeric_share = float(
+        pd.to_numeric(non_null.astype(str).str.replace(",", "", regex=False), errors="coerce").notna().mean()
+    )
+    if numeric_share >= 0.8:
+        return "numeric_with_text"
 
     # Ordinal heuristic on common clinical/education scales
     str_vals = set(non_null.astype(str).str.strip().str.lower().unique())

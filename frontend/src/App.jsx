@@ -62,6 +62,7 @@ const VARIABLE_TYPE_LABELS = {
   text: "free text",
   empty: "empty column",
   invalid_numeric: "numeric with bad values",
+  numeric_with_text: "numeric (with text cells)",
 };
 
 function fmtNum(value, digits = 4) {
@@ -312,11 +313,18 @@ export default function App() {
   const localQuality = useMemo(() => (workingRows.length ? assessQualityOffline(workingRows) : null), [workingRows]);
 
   const profile = backendOnline && backendOverview ? backendOverview.profile : localProfile;
+  const defaultEdaCol = useMemo(() => {
+    const info = profile?.columns || [];
+    const categorical = info.find(
+      (c) => ["nominal", "ordinal", "binary"].includes(c.variable_type) && c.unique > 1 && c.unique <= 60
+    );
+    return categorical?.name || numericCols[0] || (info[0]?.name ?? "");
+  }, [profile, numericCols]);
   const quality = backendOnline && backendOverview ? backendOverview.quality : localQuality;
   const numericCols = useMemo(() => {
     const info = profile?.columns || [];
     const declared = info
-      .filter((c) => ["continuous", "discrete", "binary"].includes(c.variable_type || c.type))
+      .filter((c) => ["continuous", "discrete", "binary", "numeric_with_text"].includes(c.variable_type || c.type))
       .map((c) => c.name);
     // A column stored as text that is mostly numbers (an amount with a few
     // "undisclosed" cells, say) is still a number column for charts and tests.
@@ -336,13 +344,6 @@ export default function App() {
 
   useEffect(() => {
     if (cols.length && !cleanCol) setCleanCol(cols[0]);
-    if (cols.length && !edaCol) {
-      const info = profile?.columns || [];
-      const categorical = info.find(
-        (c) => ["nominal", "ordinal", "binary"].includes(c.variable_type) && c.unique > 1 && c.unique <= 60
-      );
-      setEdaCol(categorical ? categorical.name : numericCols[0] || cols[0]);
-    }
     if (numericCols.length >= 2 && !scatterX) {
       setScatterX(numericCols[0]);
       setScatterY(numericCols[1]);
@@ -1227,17 +1228,17 @@ export default function App() {
               <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                   <h3 className="font-semibold text-slate-900">Distribution Explorer</h3>
-                  <select value={edaCol} onChange={(e) => setEdaCol(e.target.value)} className="border border-slate-300 rounded px-2.5 py-1 text-sm max-w-full">
+                  <select value={edaCol || defaultEdaCol} onChange={(e) => setEdaCol(e.target.value)} className="border border-slate-300 rounded px-2.5 py-1 text-sm max-w-full">
                     {cols.map((c) => <option key={c} value={c}>{c}</option>)}
                   </select>
                 </div>
-                {numericCols.includes(edaCol) ? (
+                {numericCols.includes(edaCol || defaultEdaCol) ? (
                   <>
-                    <HistogramChart rows={workingRows} column={edaCol} />
-                    <NumericSummary rows={workingRows} column={edaCol} />
+                    <HistogramChart rows={workingRows} column={edaCol || defaultEdaCol} />
+                    <NumericSummary rows={workingRows} column={edaCol || defaultEdaCol} />
                   </>
                 ) : (
-                  <BarCountChart rows={workingRows} column={edaCol} />
+                  <BarCountChart rows={workingRows} column={edaCol || defaultEdaCol} />
                 )}
               </div>
 
