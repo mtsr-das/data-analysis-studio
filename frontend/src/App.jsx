@@ -300,6 +300,16 @@ export default function App() {
   const [rangePreview, setRangePreview] = useState(null);
   const [checklist, setChecklist] = useState(null);
   const [numbersPreview, setNumbersPreview] = useState(null);
+  const [crossOutput, setCrossOutput] = useState("");
+  const [crossQty, setCrossQty] = useState("");
+  const [crossPrice, setCrossPrice] = useState("");
+  const [crossDiscount, setCrossDiscount] = useState("");
+  const [crossTolerance, setCrossTolerance] = useState("0.01");
+  const [crossAction, setCrossAction] = useState("flag");
+  const [crossPreview, setCrossPreview] = useState(null);
+  const [recipeSteps, setRecipeSteps] = useState(null);
+  const [recipePreview, setRecipePreview] = useState(null);
+  const [recipeName, setRecipeName] = useState("");
 
   const notify = (text, type = "info") => {
     setStatusMsg({ type, text });
@@ -844,10 +854,45 @@ export default function App() {
     }
   }
 
-  function goToStep(control) {
+  function goToStep(control, column, range, crossSpecHint) {
     if (!control || !control.tab) return;
-    if (control.tab === "clean") setCleanTool(control.tool || "standard");
-    if (control.tab === "stats" && control.test) setTestType(control.test);
+    if (control.tab === "clean") {
+      const tool = control.tool || "standard";
+      setCleanTool(tool);
+      if (tool === "cross" && crossSpecHint) {
+        setCrossOutput(crossSpecHint.output || "");
+        setCrossQty(crossSpecHint.quantity || "");
+        setCrossPrice(crossSpecHint.price || "");
+        setCrossDiscount(crossSpecHint.discount || "");
+        setCrossTolerance(String(crossSpecHint.tolerance ?? 0.01));
+        setCrossAction("flag");
+        setCrossPreview(null);
+      }
+      if (column) {
+        if (tool === "labels") {
+          setMapCol(column);
+          setMapValues(null);
+        } else if (tool === "dates") {
+          setDateCol(column);
+          setDateReport(null);
+        } else if (tool === "numbers") {
+          setNumbersPreview(null);
+          handleLoadNumbers();
+        } else if (tool === "ranges" && range && range.column === column) {
+          setRangeRules((prev) => [
+            ...prev.filter((r) => r.column !== column),
+            { column, min: range.min ?? "", max: range.max ?? "", action: "flag" },
+          ]);
+          setRangePreview(null);
+        } else {
+          setCleanCol(column);
+        }
+      }
+    }
+    if (control.tab === "stats") {
+      if (control.test) setTestType(control.test);
+      if (column) setStatParams((prev) => ({ ...prev, column, outcome: column }));
+    }
     setActiveTab(control.tab);
     setNavOpen(false);
   }
@@ -876,6 +921,96 @@ export default function App() {
       notify(`Converted "${item.column}": ${applied} cell(s) are now real numbers.`, "success");
       const again = await api.getNumbersPreview(activeId);
       setNumbersPreview(again.columns || []);
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function crossSpec() {
+    return {
+      output: crossOutput,
+      quantity: crossQty,
+      price: crossPrice,
+      discount: crossDiscount || null,
+      tolerance: Number(crossTolerance) || 0.01,
+      action: crossAction,
+    };
+  }
+
+  async function handlePreviewCross() {
+    if (!backendOnline || !activeId) return notify("This needs the connected backend and a project.", "error");
+    if (!crossOutput || !crossQty || !crossPrice) return notify("Choose the dependent column, the quantity column and the price column.", "error");
+    setBusy(true);
+    try {
+      const res = await api.previewCrossCheck(activeId, crossSpec());
+      setCrossPreview(res);
+      notify(`${res.mismatch_rows} of ${res.checked_rows} checked rows disagree with the rule. Nothing written yet.`, "info");
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleApplyCross() {
+    if (!backendOnline || !activeId) return notify("This needs the connected backend.", "error");
+    if (!crossPreview) return notify("Preview the mismatches first so you can see what will change.", "error");
+    const step = { op: "cross_check", column: null, params: crossSpec() };
+    setBusy(true);
+    try {
+      const res = await api.addCleaningStep(activeId, step);
+      await refreshBackendOverview(activeId);
+      const applied = res.cleaning_log?.[res.cleaning_log.length - 1]?.affected ?? 0;
+      notify(
+        crossAction === "recompute"
+          ? `Recomputed ${applied} row(s) of ${crossOutput}.`
+          : `Flagged ${applied} row(s) in ${crossOutput}_check_flag.`,
+        "success"
+      );
+      setCrossPreview(null);
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRecipeFile(e) {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    setBusy(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const steps = Array.isArray(parsed) ? parsed : parsed.steps;
+      if (!Array.isArray(steps) || !steps.length) throw new Error("That file has no cleaning steps in it.");
+      setRecipeSteps(steps);
+      setRecipeName(file.name);
+      const preview = await api.previewRecipe(activeId, steps);
+      setRecipePreview(preview);
+      notify(`${preview.will_apply.length} step(s) can run on this file, ${preview.will_skip.length} will be skipped. Nothing applied yet.`, "info");
+    } catch (err) {
+      setRecipeSteps(null);
+      setRecipePreview(null);
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+      e.target.value = "";
+    }
+  }
+
+  async function handleApplyRecipe() {
+    if (!recipePreview || !recipeSteps) return;
+    setBusy(true);
+    try {
+      const res = await api.applyRecipe(activeId, recipeSteps);
+      await refreshBackendOverview(activeId);
+      notify(`Applied ${res.applied} step(s) from the recipe${res.skipped.length ? `, skipped ${res.skipped.length}` : ""}.`, "success");
+      setRecipePreview(null);
+      setRecipeSteps(null);
+      setRecipeName("");
     } catch (err) {
       notify(err.message, "error");
     } finally {
@@ -1293,8 +1428,8 @@ export default function App() {
                       </div>
                       <div className="mt-3 flex flex-wrap items-center gap-2">
                         {s.control && s.control.tab ? (
-                          <button onClick={() => goToStep(s.control)} className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-medium">
-                            Go to {s.control.label}
+                          <button onClick={() => goToStep(s.control, s.column, s.range, s.cross_spec)} className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-medium">
+                            Go to {s.control.label}{s.column ? ` \u00b7 ${s.column}` : ""}
                           </button>
                         ) : (
                           <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">Manual step</span>
@@ -1418,6 +1553,8 @@ export default function App() {
                   { id: "dates", label: "Date parser" },
                   { id: "ranges", label: "Range rules" },
                   { id: "numbers", label: "Numbers as text" },
+                  { id: "cross", label: "Cross-column check" },
+                  { id: "recipe", label: "Saved recipe" },
                 ].map((t) => (
                   <button
                     key={t.id}
@@ -1751,6 +1888,149 @@ export default function App() {
                           </div>
                         </div>
                       )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {cleanTool === "cross" && (
+                <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                  <div>
+                    <h3 className="font-semibold text-slate-900">Cross-column check</h3>
+                    <p className="text-xs text-slate-500">
+                      Compare one column with a formula built from others: dependent = quantity x price x (1 - discount/100).
+                      The count comes first; nothing is written until you press Apply.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
+                    <div>
+                      <label className="text-[11px] text-slate-500">Dependent column (to check)</label>
+                      <select value={crossOutput || cols[0] || ""} onChange={(e) => { setCrossOutput(e.target.value); setCrossPreview(null); }} className="w-full border border-slate-300 rounded-lg px-2 py-1.5 text-xs">
+                        {cols.map((c) => <option key={c} value={c}>{c}</option>)}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-slate-500">Quantity</label>
+                      <select value={crossQty || numericCols[0] || ""} onChange={(e) => { setCrossQty(e.target.value); setCrossPreview(null); }} className="w-full border border-slate-300 rounded-lg px-2 py-1.5 text-xs">
+                        {numericCols.map((c) => <option key={c} value={c}>{c}</option>)}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-slate-500">Unit price</label>
+                      <select value={crossPrice || numericCols[1] || numericCols[0] || ""} onChange={(e) => { setCrossPrice(e.target.value); setCrossPreview(null); }} className="w-full border border-slate-300 rounded-lg px-2 py-1.5 text-xs">
+                        {numericCols.map((c) => <option key={c} value={c}>{c}</option>)}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-slate-500">Discount (optional)</label>
+                      <select value={crossDiscount} onChange={(e) => { setCrossDiscount(e.target.value); setCrossPreview(null); }} className="w-full border border-slate-300 rounded-lg px-2 py-1.5 text-xs">
+                        <option value="">(no discount column)</option>
+                        {numericCols.map((c) => <option key={c} value={c}>{c}</option>)}
+                      </select>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-end gap-3 text-xs">
+                    <label className="flex items-center gap-1">
+                      Tolerance
+                      <input value={crossTolerance} onChange={(e) => { setCrossTolerance(e.target.value); setCrossPreview(null); }} className="w-16 border border-slate-300 rounded px-2 py-1" />
+                      (share of the expected amount, 0.01 = 1%)
+                    </label>
+                    <label className="inline-flex items-center gap-1">
+                      <input type="radio" checked={crossAction === "flag"} onChange={() => { setCrossAction("flag"); setCrossPreview(null); }} />
+                      Flag only
+                    </label>
+                    <label className="inline-flex items-center gap-1">
+                      <input type="radio" checked={crossAction === "recompute"} onChange={() => { setCrossAction("recompute"); setCrossPreview(null); }} />
+                      Recompute {crossOutput || "the dependent column"}
+                    </label>
+                  </div>
+                  {crossPreview && (
+                    <div className="space-y-2">
+                      <p className="text-xs text-slate-700">
+                        <b>{crossPreview.mismatch_rows}</b> of <b>{crossPreview.checked_rows}</b> checked rows disagree with the rule
+                        (tolerance {crossPreview.tolerance} of the expected amount).
+                        {crossAction === "recompute" ? ` Applying will overwrite ${crossPreview.mismatch_rows} cell(s) of ${crossPreview.output}.` : ""}
+                      </p>
+                      {crossPreview.warning && <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded p-2">{crossPreview.warning}</p>}
+                      <div className="border border-slate-200 rounded-lg overflow-hidden">
+                        <table className="w-full text-xs">
+                          <thead className="bg-slate-50 text-slate-600">
+                            <tr><th className="p-2 text-left">Row</th><th className="p-2 text-right">Stored</th><th className="p-2 text-right">Expected</th><th className="p-2 text-right">Difference</th></tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {crossPreview.examples.map((x, i) => (
+                              <tr key={i}><td className="p-2">{x.row}</td><td className="p-2 text-right font-mono">{x.stored}</td><td className="p-2 text-right font-mono">{x.expected}</td><td className="p-2 text-right font-mono">{x.difference}</td></tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    <button onClick={handlePreviewCross} disabled={busy || !backendOnline} className="px-3 py-2 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-lg text-sm">
+                      Preview mismatches
+                    </button>
+                    <button onClick={handleApplyCross} disabled={busy || !crossPreview} className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white rounded-lg text-sm font-medium">
+                      {crossAction === "recompute" ? `Recompute ${crossPreview ? crossPreview.mismatch_rows : 0} row(s)` : `Flag ${crossPreview ? crossPreview.mismatch_rows : 0} row(s)`}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {cleanTool === "recipe" && (
+                <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                  <div>
+                    <h3 className="font-semibold text-slate-900">Saved cleaning recipe</h3>
+                    <p className="text-xs text-slate-500">
+                      Download the steps you have applied here as a small JSON file, then load that file onto another dataset to
+                      replay them. Steps whose column is missing in the new file are skipped and listed, never applied by guess.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {activeId && steps.length > 0 ? (
+                      <a href={api.recipeUrl(activeId)} download className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-lg text-xs font-medium">
+                        <Download className="w-4 h-4" /> Download recipe ({steps.length} step(s))
+                      </a>
+                    ) : recipePreview ? null : (
+                      <span className="text-xs text-slate-500">Apply at least one cleaning step to have something to save.</span>
+                    )}
+                    <label className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 rounded-lg text-xs cursor-pointer">
+                      <Upload className="w-4 h-4" /> Load a recipe file
+                      <input type="file" accept=".json,application/json" onChange={handleRecipeFile} className="hidden" />
+                    </label>
+                    {recipeName && <span className="text-xs text-slate-500 font-mono">{recipeName}</span>}
+                  </div>
+                  {recipePreview && (
+                    <div className="space-y-2 text-xs">
+                      <p className="text-slate-700">
+                        <b>{recipePreview.will_apply.length}</b> of {recipePreview.n_steps} step(s) fit this file
+                        {recipePreview.will_skip.length ? `, ${recipePreview.will_skip.length} will be skipped` : ""}.
+                      </p>
+                      <div className="max-h-48 overflow-y-auto border border-slate-200 rounded">
+                        <table className="w-full">
+                          <tbody className="divide-y divide-slate-100">
+                            {recipePreview.will_apply.map((w) => (
+                              <tr key={`a${w.index}`}>
+                                <td className="p-1.5 font-mono text-emerald-700">apply</td>
+                                <td className="p-1.5 font-mono">{w.op}</td>
+                                <td className="p-1.5 text-slate-600">{w.column || ""}</td>
+                                <td className="p-1.5"></td>
+                              </tr>
+                            ))}
+                            {recipePreview.will_skip.map((w, i) => (
+                              <tr key={`s${i}`}>
+                                <td className="p-1.5 font-mono text-amber-700">skip</td>
+                                <td className="p-1.5 font-mono">{w.op}</td>
+                                <td className="p-1.5 text-slate-600">{w.column || ""}</td>
+                                <td className="p-1.5 text-slate-500">{w.reason}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      <button onClick={handleApplyRecipe} disabled={busy || !recipePreview.will_apply.length} className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white rounded-lg text-sm font-medium">
+                        Apply recipe
+                      </button>
                     </div>
                   )}
                 </div>
