@@ -440,7 +440,10 @@ def _clean_code(steps: Sequence[Dict[str, Any]], language: str = "python") -> st
             elif op == "cast_type":
                 target = params.get("target_type")
                 if target == "numeric":
-                    lines.append("df[%r] = pd.to_numeric(df[%r], errors='coerce')" % (col, col))
+                    if params.get("strip_currency"):
+                        lines.append("df[%r] = pd.to_numeric(df[%r].astype(str).str.replace(r'[$,]', '', regex=True), errors='coerce')" % (col, col))
+                    else:
+                        lines.append("df[%r] = pd.to_numeric(df[%r], errors='coerce')" % (col, col))
                 elif target == "datetime":
                     lines.append("df[%r] = pd.to_datetime(df[%r], errors='coerce')" % (col, col))
                 elif target == "string":
@@ -554,7 +557,10 @@ def _clean_code(steps: Sequence[Dict[str, Any]], language: str = "python") -> st
                     lines.append('df[["%s"]][df[["%s"]] == %r] <- %r' % (new_col, col, old, new))
             elif op == "cast_type":
                 if params.get("target_type") == "numeric":
-                    lines.append('df[["%s"]] <- as.numeric(df[["%s"]])' % (col, col))
+                    if params.get("strip_currency"):
+                        lines.append('df[["%s"]] <- suppressWarnings(as.numeric(gsub("[$,]", "", as.character(df[["%s"]]))))' % (col, col))
+                    else:
+                        lines.append('df[["%s"]] <- as.numeric(df[["%s"]])' % (col, col))
             elif op == "sort":
                 lines.append('df <- df[order(df[["%s"]]), , drop = FALSE]' % col)
             elif op == "label_mapping":
