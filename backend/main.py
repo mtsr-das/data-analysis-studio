@@ -7,6 +7,7 @@ ReportLab PDF / python-docx DOCX exports with temp-file cleanup, SQLite persiste
 """
 from __future__ import annotations
 import io
+import json
 import os
 import re
 import secrets
@@ -37,6 +38,7 @@ from .stats_engine import (
     adjust_pvalues, recommend_statistical_test,
 )
 from .checklist import build_cleaning_checklist, preview_numbers
+from .data_engine import cross_check_frame, preview_cross_check
 from .codegen_engine import generate_python_script, generate_r_script
 from .report_engine import generate_pdf_report, generate_docx_report
 from .database import StudioDatabase
@@ -211,6 +213,19 @@ class CleaningStepPayload(BaseModel):
     op: str
     column: Optional[str] = None
     params: Dict[str, Any] = {}
+
+
+class CrossCheckPayload(BaseModel):
+    output: str
+    quantity: str
+    price: str
+    discount: Optional[str] = None
+    tolerance: float = 0.01
+    action: str = "flag"
+
+
+class RecipePayload(BaseModel):
+    steps: List[Dict[str, Any]] = []
 
 
 class LabelMappingPreviewPayload(BaseModel):
@@ -393,6 +408,111 @@ def cleaning_checklist(project_id: str):
     return build_cleaning_checklist(df, raw_df, proj)
 
 
+@app.post("/api/projects/{project_id}/cross/preview")
+def cross_preview(project_id: str, payload: CrossCheckPayload):
+    """Count the rows where a dependent column disagrees with its formula."""
+    proj, df, _ = _load_working_df(project_id)
+    spec = payload.model_dump()
+    try:
+        return preview_cross_check(df, spec)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+RECIPE_OPS = {
+    "drop_duplicates", "drop_column", "rename_column", "trim_whitespace", "standardize_case",
+    "standardize_labels", "label_mapping", "parse_dates", "replace_value", "impute",
+    "listwise_delete", "filter_range", "exclude_rows", "transform", "recode", "cast_type",
+    "sort", "range_rules", "cross_check",
+}
+
+
+def _recipe_split(df: pd.DataFrame, steps: List[Dict[str, Any]]):
+    """Split a saved recipe into the steps this file can run and the ones it cannot."""
+    will: List[Dict[str, Any]] = []
+    skip: List[Dict[str, Any]] = []
+    for idx, step in enumerate(steps):
+        op = step.get("op")
+        col = step.get("column")
+        params = dict(step.get("params") or {})
+        reason = None
+        if op not in RECIPE_OPS:
+            reason = "unknown step type"
+        elif col and col not in df.columns:
+            reason = "column '%s' is not in this file" % col
+        elif op == "range_rules":
+            rules = [r for r in params.get("rules", []) if r.get("column") in df.columns]
+            dropped = [r.get("column") for r in params.get("rules", []) if r.get("column") not in df.columns]
+            if not rules:
+                reason = "none of its columns are in this file"
+            else:
+                params["rules"] = rules
+                if dropped:
+                    step = dict(step, params=params)
+                    skip.append({"index": idx, "op": op, "column": None,
+                                 "reason": "partly skipped: no column %s" % ", ".join(str(d) for d in dropped)})
+        elif op == "cross_check":
+            missing = [k for k in (params.get("output"), params.get("quantity"), params.get("price"), params.get("discount"))
+                       if k and k not in df.columns]
+            if missing:
+                reason = "column(s) missing: %s" % ", ".join(missing)
+        if reason:
+            skip.append({"index": idx, "op": op, "column": col, "reason": reason})
+        else:
+            will.append({"index": idx, "op": op, "column": col, "params": params})
+    return will, skip
+
+
+@app.get("/api/projects/{project_id}/recipe")
+def export_recipe(project_id: str):
+    """Download the cleaning steps as a small JSON file that can be replayed on another dataset."""
+    proj = DB.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    recipe = {
+        "app": "Data Analysis Studio",
+        "recipe_version": 1,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "source_file": proj.get("raw_filename") or "",
+        "steps": proj.get("cleaning_steps") or [],
+    }
+    body = json.dumps(recipe, indent=2, default=str)
+    fname = "%s_recipe.json" % _safe_filename(proj.get("name") or "project")
+    return StreamingResponse(iter([body]), media_type="application/json",
+                             headers={"Content-Disposition": 'attachment; filename="%s"' % fname})
+
+
+@app.post("/api/projects/{project_id}/recipe/preview")
+def preview_recipe(project_id: str, payload: RecipePayload):
+    """Which steps of a saved recipe this dataset can run, and which will be skipped."""
+    proj, df, _ = _load_working_df(project_id)
+    will, skip = _recipe_split(df, payload.steps)
+    return {"will_apply": will, "will_skip": skip, "n_steps": len(payload.steps),
+            "note": "Nothing is applied until you press Apply recipe."}
+
+
+@app.post("/api/projects/{project_id}/recipe/apply")
+def apply_recipe(project_id: str, payload: RecipePayload):
+    """Append the recipe's steps to the pipeline, skipping the ones this file cannot take."""
+    proj = DB.get_project(project_id)
+    if not proj or not proj["raw_csv"]:
+        raise HTTPException(status_code=404, detail="Project or dataset not found.")
+    raw_df = pd.read_csv(io.StringIO(proj["raw_csv"]))
+    will, skip = _recipe_split(raw_df, payload.steps)
+    if not will:
+        return {"applied": 0, "skipped": skip, "cleaning_log": proj["cleaning_steps"], "n_rows": len(raw_df),
+                "n_cols": len(raw_df.columns),
+                "note": "None of the recipe's steps fit this file. Nothing was changed."}
+    steps = list(proj["cleaning_steps"]) + [{"op": w["op"], "column": w["column"], "params": w["params"]} for w in will]
+    try:
+        working_df, log = run_pipeline(raw_df, steps)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    DB.update_pipeline(project_id, steps)
+    return {"applied": len(will), "skipped": skip, "cleaning_log": log,
+            "n_rows": len(working_df), "n_cols": len(working_df.columns)}
+
+
 @app.get("/api/projects/{project_id}/values")
 def column_values(project_id: str, column: str, limit: int = 300):
     """Every distinct value in one column with its row count. Read-only."""
@@ -522,6 +642,8 @@ def list_analyses(project_id: str):
 
 @app.delete("/api/projects/{project_id}/analyses/{index}")
 def delete_analysis(project_id: str, index: int):
+    if not DB.get_project(project_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
     try:
         DB.delete_analysis(project_id, index)
         return {"deleted": index}

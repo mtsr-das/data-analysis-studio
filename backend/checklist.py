@@ -425,11 +425,11 @@ def build_cleaning_checklist(df: pd.DataFrame, raw_df: Optional[pd.DataFrame] = 
     # 8 ---------------------------------------------------------------- cross-column
     cross = _cross_column_check(df)
     if cross is None:
-        cross_summary = "This file has no total / quantity / price trio to check against each other."
+        cross_summary = "This file has no total / quantity / price trio to check against each other. Pick the columns by hand in the cross-column check if it has one."
         cross_status = "clear"
         cross_count = 0
     else:
-        cross_status = "manual"
+        cross_status = "problem" if cross["mismatch_rows"] else "clear"
         cross_count = cross["mismatch_rows"]
         cross_summary = "%s of %s checked rows do not match %s x %s x (1 - %s/100)." % (
             f"{cross['mismatch_rows']:,}",
@@ -445,17 +445,20 @@ def build_cleaning_checklist(df: pd.DataFrame, raw_df: Optional[pd.DataFrame] = 
         "summary": cross_summary,
         "problem": "Each column can look fine on its own and still disagree with another: a total that is not quantity x price, a delivery date before the order date, an age that contradicts a birth year. These errors are invisible in a single-column check.",
         "why_order": "After ranges. You need both numbers to be real numbers and inside their own limits before you can compare them with each other; otherwise every row looks wrong.",
-        "control": {"label": "No tool in the app yet", "tab": None, "tool": None, "name": "This step is manual"},
-        "if_clear": "Nothing to compare, or nothing disagrees.",
-        "manual": True,
-        "manual_help": [
-            "In Excel: add a helper column with the formula =Quantity*Unit_Price*(1-Discount/100), then subtract the stored total and filter where the difference is more than a cent.",
-            "In the generated script: open Python / R Code, copy the script, and add a line such as df['expected'] = df['Quantity']*df['Unit_Price']*(1-df['Discount'].fillna(0)/100) before comparing it with df['Total_Amount'].",
-            "Decide per row: is the total wrong, or is the quantity, price or discount the wrong one? Do not simply overwrite the total.",
-        ],
+        "control": {"label": "Clean Pipeline", "tab": "clean", "tool": "cross", "name": "Cross-column check: pick the columns and the rule, preview the mismatches, then flag or recompute"},
+        "if_clear": "Nothing disagrees within the tolerance. Run the check anyway if the file has the same columns, so a future file is checked the same way.",
+        "manual": False,
+        "manual_help": [],
         "details": ([{"text": "row %d: stored %s, expected %s" % (e["row"], e["stored"], e["expected"])} for e in cross["examples"]] if cross else []),
         "examples": (cross["examples"] if cross else []),
         "columns_used": ({k: cross[k] for k in ("total_column", "quantity_column", "price_column", "discount_column")} if cross else {}),
+        "cross_spec": ({
+            "output": cross["total_column"],
+            "quantity": cross["quantity_column"],
+            "price": cross["price_column"],
+            "discount": cross["discount_column"],
+            "tolerance": 0.01,
+        } if cross else None),
     })
 
     # 9 ---------------------------------------------------------------- outliers
@@ -543,6 +546,28 @@ def build_cleaning_checklist(df: pd.DataFrame, raw_df: Optional[pd.DataFrame] = 
         "manual": False,
         "details": [],
     })
+
+    # Which columns each step is about, so the button can open the right tool
+    # on the right column instead of the first column in the file.
+    primary = {
+        "text": [c["column"] for c in sorted(ws["columns"], key=lambda c: c["cells"], reverse=True)] + [c["column"] for c in cases],
+        "dates": [d["label"] for d in date_details],
+        "numbers": [n["column"] for n in sorted(numbers, key=lambda n: n["currency_or_separator_cells"], reverse=True)],
+        "labels": [g["column"] for g in sorted(label_groups, key=lambda g: g["rows"], reverse=True)],
+        "ranges": [s["column"] for s in violating],
+        "cross": [cross["total_column"]] if cross else [],
+        "outliers": [c["column"] for c in outliers["columns"]],
+        "missing": [name for name, _ in missing_by_col],
+    }
+    range_hint = None
+    if violating:
+        range_hint = {"column": violating[0]["column"], "min": violating[0]["min"], "max": violating[0]["max"]}
+    for step in steps:
+        columns_for_step = primary.get(step["id"], [])
+        step["columns"] = columns_for_step
+        step["column"] = columns_for_step[0] if columns_for_step else None
+        if step["id"] == "ranges":
+            step["range"] = range_hint
 
     problems = sum(1 for s in steps if s["status"] == "problem")
     manual = sum(1 for s in steps if s["manual"])

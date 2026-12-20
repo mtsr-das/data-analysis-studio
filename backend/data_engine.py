@@ -1069,6 +1069,68 @@ def preview_range_rules(df: pd.DataFrame, rules: List[Dict[str, Any]]) -> Dict[s
             "note": "Counts are computed on the current working dataset. Nothing is changed until you apply."}
 
 
+def cross_check_frame(df: pd.DataFrame, spec: Dict[str, Any]) -> Dict[str, Any]:
+    """Compare a dependent column with a formula built from other columns.
+
+    spec = {"output": "Total_Amount", "quantity": "Quantity", "price": "Unit_Price",
+            "discount": "Discount" (optional), "tolerance": 0.01}
+    The tolerance is the larger of two cents and `tolerance` of the expected value,
+    so rounding in the source file is not reported as an error.
+    """
+    output = spec.get("output")
+    qty = spec.get("quantity")
+    price = spec.get("price")
+    discount = spec.get("discount")
+    for label, col in (("output", output), ("quantity", qty), ("price", price)):
+        if not col:
+            raise ValueError("The cross-column rule needs a %s column." % label)
+        if col not in df.columns:
+            raise ValueError("Column '%s' not found." % col)
+    if discount and discount not in df.columns:
+        discount = None
+    q = _numeric_view(df[qty])
+    p = _numeric_view(df[price])
+    d = _numeric_view(df[discount]).fillna(0.0) if discount else pd.Series(0.0, index=df.index)
+    stored = _numeric_view(df[output])
+    expected = q * p * (1.0 - d / 100.0)
+    comparable = stored.notna() & q.notna() & p.notna()
+    tol = float(spec.get("tolerance") if spec.get("tolerance") not in (None, "") else 0.01)
+    tolerance = np.maximum(0.02, expected.abs() * tol)
+    mask = (comparable & ((stored - expected).abs() > tolerance)).fillna(False)
+    return {"expected": expected, "stored": stored, "mask": mask, "comparable": comparable,
+            "tolerance": tolerance, "discount_used": discount}
+
+
+def preview_cross_check(df: pd.DataFrame, spec: Dict[str, Any]) -> Dict[str, Any]:
+    res = cross_check_frame(df, spec)
+    mask = res["mask"]
+    examples = []
+    for idx in df.index[mask][:10]:
+        stored = res["stored"].loc[idx]
+        expected = res["expected"].loc[idx]
+        examples.append({
+            "row": int(list(df.index).index(idx) + 1),
+            "stored": None if pd.isna(stored) else round(float(stored), 2),
+            "expected": None if pd.isna(expected) else round(float(expected), 2),
+            "difference": None if pd.isna(stored) or pd.isna(expected) else round(float(stored - expected), 2),
+        })
+    negative_expected = int(((mask) & (res["expected"] <= 0)).sum())
+    return {
+        "negative_expected": negative_expected,
+        "warning": ("%d of the mismatched rows expect a zero or negative amount, usually because an input is impossible (a negative quantity, say). Recomputing would copy that error into the total." % negative_expected) if negative_expected else None,
+        "output": spec.get("output"),
+        "quantity": spec.get("quantity"),
+        "price": spec.get("price"),
+        "discount": res["discount_used"],
+        "checked_rows": int(res["comparable"].sum()),
+        "mismatch_rows": int(mask.sum()),
+        "tolerance": float(spec.get("tolerance") if spec.get("tolerance") not in (None, "") else 0.01),
+        "examples": examples,
+        "n_rows": int(len(df)),
+        "note": "Counts are computed on the current working dataset. Nothing is written until you apply.",
+    }
+
+
 def apply_cleaning_step(df: pd.DataFrame, step: Dict[str, Any]) -> Tuple[pd.DataFrame, int]:
     """
     Apply ONE explicit, reproducible cleaning step on a copy of df.
@@ -1313,6 +1375,25 @@ def apply_cleaning_step(df: pd.DataFrame, step: Dict[str, Any]) -> Tuple[pd.Data
             affected = before_rows - len(out)
         else:
             affected = cells
+    elif op == "cross_check":
+        spec = dict(params or {})
+        res = cross_check_frame(out, spec)
+        output = spec["output"]
+        action = str(spec.get("action", "flag")).lower()
+        mask = res["mask"]
+        expected = res["expected"]
+        stored = res["stored"]
+        if action == "recompute":
+            out[output] = expected.where(mask, stored)
+            affected = int(mask.sum())
+        elif action == "flag":
+            affected = int(mask.sum())
+            if affected:
+                labels = pd.Series("", index=out.index, dtype=object)
+                labels = labels.mask(mask, "expected " + expected.round(2).astype(str))
+                out["%s_check_flag" % output] = labels.where(mask, "")
+        else:
+            raise ValueError("Cross-column action must be 'flag' or 'recompute' - got %r." % (action,))
     else:
         raise ValueError(f"Unknown cleaning operation: '{op}'.")
 

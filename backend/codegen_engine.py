@@ -498,6 +498,27 @@ def _clean_code(steps: Sequence[Dict[str, Any]], language: str = "python") -> st
                 if drop_terms:
                     lines.append("_drop = %s" % " | ".join(drop_terms))
                     lines.append("df = df[~_drop.fillna(False)].reset_index(drop=True)")
+            elif op == "cross_check":
+                spec = params or {}
+                q = spec.get("quantity")
+                pr = spec.get("price")
+                dsc = spec.get("discount")
+                out_col = spec.get("output")
+                tol = float(spec.get("tolerance") if spec.get("tolerance") not in (None, "") else 0.01)
+                action = str(spec.get("action", "flag")).lower()
+                lines.append("_q = pd.to_numeric(df[%r].astype(str).str.replace(r'[$,]', '', regex=True), errors='coerce')" % q)
+                lines.append("_p = pd.to_numeric(df[%r].astype(str).str.replace(r'[$,]', '', regex=True), errors='coerce')" % pr)
+                if dsc:
+                    lines.append("_d = pd.to_numeric(df[%r].astype(str).str.replace(r'[$,]', '', regex=True), errors='coerce').fillna(0.0)" % dsc)
+                else:
+                    lines.append("_d = pd.Series(0.0, index=df.index)")
+                lines.append("_st = pd.to_numeric(df[%r].astype(str).str.replace(r'[$,]', '', regex=True), errors='coerce')" % out_col)
+                lines.append("_exp = _q * _p * (1.0 - _d / 100.0)")
+                lines.append("_mask = (_st.notna() & _q.notna() & _p.notna() & ((_st - _exp).abs() > np.maximum(0.02, _exp.abs() * %r))).fillna(False)" % tol)
+                if action == "recompute":
+                    lines.append("df[%r] = _exp.where(_mask, _st)" % out_col)
+                else:
+                    lines.append("if _mask.any():\n    _flag = pd.Series('', index=df.index, dtype=object).mask(_mask, 'expected ' + _exp.round(2).astype(str))\n    df[%r] = _flag.where(_mask, '')" % ("%s_check_flag" % out_col))
             else:
                 raise ValueError("Unsupported cleaning operation '%s' in code generation." % op)
         else:  # R
@@ -604,6 +625,27 @@ def _clean_code(steps: Sequence[Dict[str, Any]], language: str = "python") -> st
                 if drop_terms:
                     lines.append("_drop <- %s" % " | ".join(drop_terms))
                     lines.append("df <- df[!_drop, , drop = FALSE]")
+            elif op == "cross_check":
+                spec = params or {}
+                q = spec.get("quantity")
+                pr = spec.get("price")
+                dsc = spec.get("discount")
+                out_col = spec.get("output")
+                tol = float(spec.get("tolerance") if spec.get("tolerance") not in (None, "") else 0.01)
+                action = str(spec.get("action", "flag")).lower()
+                lines.append('_q <- suppressWarnings(as.numeric(gsub("[$,]", "", as.character(df[["%s"]]))))' % q)
+                lines.append('_p <- suppressWarnings(as.numeric(gsub("[$,]", "", as.character(df[["%s"]]))))' % pr)
+                if dsc:
+                    lines.append('_d <- suppressWarnings(as.numeric(gsub("[$,]", "", as.character(df[["%s"]])))); _d[is.na(_d)] <- 0' % dsc)
+                else:
+                    lines.append("_d <- rep(0, nrow(df))")
+                lines.append('_st <- suppressWarnings(as.numeric(gsub("[$,]", "", as.character(df[["%s"]]))))' % out_col)
+                lines.append("_exp <- _q * _p * (1 - _d / 100)")
+                lines.append("_mask <- !is.na(_st) & !is.na(_q) & !is.na(_p) & (abs(_st - _exp) > pmax(0.02, abs(_exp) * %r))" % tol)
+                if action == "recompute":
+                    lines.append('df[["%s"]] <- ifelse(_mask, _exp, _st)' % out_col)
+                else:
+                    lines.append('_flag <- rep("", nrow(df)); _flag[_mask] <- paste0("expected ", round(_exp[_mask], 2)); df[["%s"]] <- _flag' % ("%s_check_flag" % out_col))
             else:
                 raise ValueError("Unsupported cleaning operation '%s' in R code generation." % op)
     return "\n".join(lines) if lines else ("# No cleaning steps were applied." if language == "python" else "# No cleaning steps were applied.")
