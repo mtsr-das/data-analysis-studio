@@ -1222,7 +1222,11 @@ def apply_cleaning_step(df: pd.DataFrame, step: Dict[str, Any]) -> Tuple[pd.Data
         if col in out.columns:
             target = params.get("target_type")
             if target == "numeric":
-                converted = pd.to_numeric(out[col], errors="coerce")
+                if params.get("strip_currency"):
+                    cleaned = out[col].astype(str).str.replace(r"[$,]", "", regex=True).str.strip()
+                    converted = pd.to_numeric(cleaned, errors="coerce")
+                else:
+                    converted = pd.to_numeric(out[col], errors="coerce")
                 affected = int(converted.notna().sum())
                 out[col] = converted
             elif target == "datetime":
