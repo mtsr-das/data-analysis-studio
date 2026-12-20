@@ -67,15 +67,17 @@ class TestCleaningChecklist(unittest.TestCase):
             self.assertEqual(by_id[step_id]["status"], "clear", msg=step_id)
             self.assertTrue(by_id[step_id]["if_clear"])
 
-    def test_cross_column_step_is_manual_and_never_offers_a_button(self):
+    def test_cross_column_step_routes_to_the_real_tool(self):
         df = messy_frame()
         result = build_cleaning_checklist(df, df, {"cleaning_steps": []})
         cross = [s for s in result["steps"] if s["id"] == "cross"][0]
-        self.assertTrue(cross["manual"])
-        self.assertIsNone(cross["control"]["tab"])
-        self.assertIn("No tool in the app yet", cross["control"]["label"])
-        self.assertEqual(cross["status"], "manual")
+        self.assertFalse(cross["manual"])
+        self.assertEqual(cross["control"]["tab"], "clean")
+        self.assertEqual(cross["control"]["tool"], "cross")
+        self.assertEqual(cross["status"], "problem")
         self.assertGreater(cross["count"], 0)  # 4 x 1200 = 4800, stored 4080
+        self.assertEqual(cross["cross_spec"]["output"], "Total_Amount")
+        self.assertEqual(cross["cross_spec"]["quantity"], "Quantity")
 
     def test_cross_column_step_clear_without_the_columns(self):
         df = tidy_frame()
@@ -92,6 +94,18 @@ class TestCleaningChecklist(unittest.TestCase):
         by_id = {s["id"]: s for s in result["steps"]}
         self.assertEqual([d["label"] for d in by_id["dates"]["details"]], [])
         self.assertNotIn("Unit_Price", [d["label"] for d in by_id["numbers"]["details"]])
+
+    def test_each_step_carries_the_column_it_is_about(self):
+        df = messy_frame()
+        result = build_cleaning_checklist(df, df, {"cleaning_steps": []})
+        by_id = {s["id"]: s for s in result["steps"]}
+        self.assertEqual(by_id["dates"]["column"], "Order_Date")
+        self.assertIn("Unit_Price", by_id["numbers"]["columns"])
+        self.assertIsNotNone(by_id["ranges"]["column"])
+        self.assertEqual(by_id["ranges"]["range"]["column"], by_id["ranges"]["column"])
+        self.assertIsNotNone(by_id["ranges"]["range"]["max"])
+        self.assertEqual(by_id["cross"]["column"], "Total_Amount")
+        self.assertIsNone(by_id["duplicates"]["column"])
 
     def test_checklist_changes_nothing(self):
         df = messy_frame()
