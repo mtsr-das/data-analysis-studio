@@ -130,6 +130,24 @@ def littles_mcar_test(df: pd.DataFrame, numeric_cols: Optional[List[str]] = None
     }
 
 
+_MCAR_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _frame_fingerprint(df: pd.DataFrame) -> str:
+    """Cheap, stable identity for a frame so an expensive test is not recomputed."""
+    try:
+        import pandas as _pd
+        miss_cols = [c for c in df.columns if df[c].isna().any()]
+        if miss_cols:
+            h = int(_pd.util.hash_pandas_object(df[miss_cols], index=False).sum())
+        else:
+            h = 0
+        h ^= hash(tuple(str(t) for t in df.dtypes))
+    except Exception:
+        h = hash(tuple(df.columns) + (len(df),))
+    return f"{df.shape}:{h}"
+
+
 def analyze_missing_data(df: pd.DataFrame) -> Dict[str, Any]:
     """Comprehensive descriptive missing data report + Little's MCAR test."""
     n_rows, n_cols = df.shape
@@ -174,7 +192,13 @@ def analyze_missing_data(df: pd.DataFrame) -> Dict[str, Any]:
                 "pct_of_rows": round(int(r["count"]) / max(n_rows, 1) * 100.0, 2),
             })
 
-    mcar = littles_mcar_test(df)
+    fp = _frame_fingerprint(df)
+    mcar = _MCAR_CACHE.get(fp)
+    if mcar is None:
+        mcar = littles_mcar_test(df)
+        if len(_MCAR_CACHE) > 32:
+            _MCAR_CACHE.clear()
+        _MCAR_CACHE[fp] = mcar
 
     mechanisms = [
         {"code": "MCAR", "name": "Missing Completely At Random", "definition": "Missingness is unrelated to both observed and unobserved data (e.g., accidental lab tube breakage).", "note": "Complete-case analysis is unbiased though loses statistical power."},

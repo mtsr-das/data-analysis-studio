@@ -9,7 +9,7 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 
 class StudioDatabase:
@@ -51,13 +51,30 @@ class StudioDatabase:
                     overrides_json TEXT DEFAULT '{}',
                     analyses_json TEXT DEFAULT '[]',
                     reports_json TEXT DEFAULT '[]',
-                    owner TEXT
+                    owner TEXT,
+                    overview_json TEXT,
+                    overview_hash TEXT
                 );
+                CREATE TABLE IF NOT EXISTS changed_cells (
+                    project_id TEXT NOT NULL,
+                    step_number INTEGER NOT NULL,
+                    op TEXT,
+                    column_name TEXT,
+                    row_number INTEGER,
+                    row_key TEXT,
+                    value_before TEXT,
+                    value_after TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_changed_cells_project ON changed_cells(project_id, step_number);
             """)
             # Lightweight migration for existing v2.0 databases
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
             if "selected_sheet" not in cols:
                 conn.execute("ALTER TABLE projects ADD COLUMN selected_sheet TEXT")
+            if "overview_json" not in cols:
+                conn.execute("ALTER TABLE projects ADD COLUMN overview_json TEXT")
+            if "overview_hash" not in cols:
+                conn.execute("ALTER TABLE projects ADD COLUMN overview_hash TEXT")
             if "owner" not in cols:
                 conn.execute("ALTER TABLE projects ADD COLUMN owner TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_projects_owner ON projects(owner)")
@@ -130,6 +147,49 @@ class StudioDatabase:
             )
             if cur.rowcount == 0:
                 raise KeyError(f"Project {pid} not found")
+
+    def get_overview_cache(self, pid: str) -> Tuple[Optional[str], Optional[str]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT overview_hash, overview_json FROM projects WHERE id = ?", (pid,)).fetchone()
+        if not row:
+            return None, None
+        return row["overview_hash"], row["overview_json"]
+
+    def set_overview_cache(self, pid: str, pipeline_hash: str, payload_json: str) -> None:
+        with self._connect(immediate=True) as conn:
+            conn.execute("UPDATE projects SET overview_hash = ?, overview_json = ? WHERE id = ?",
+                         (pipeline_hash, payload_json, pid))
+
+    def clear_overview_cache(self, pid: str) -> None:
+        with self._connect(immediate=True) as conn:
+            conn.execute("UPDATE projects SET overview_hash = NULL, overview_json = NULL WHERE id = ?", (pid,))
+
+    def add_changed_cells(self, pid: str, records: List[Dict[str, Any]]) -> None:
+        if not records:
+            return
+        with self._connect(immediate=True) as conn:
+            conn.executemany(
+                "INSERT INTO changed_cells (project_id, step_number, op, column_name, row_number, row_key, value_before, value_after)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [(pid, int(r["step_number"]), r.get("op", ""), r.get("column", ""), int(r.get("row", 0)),
+                  r.get("row_key", ""), r.get("before", ""), r.get("after", "")) for r in records],
+            )
+
+    def delete_changed_cells_from(self, pid: str, step_number: int) -> None:
+        with self._connect(immediate=True) as conn:
+            conn.execute("DELETE FROM changed_cells WHERE project_id = ? AND step_number >= ?", (pid, int(step_number)))
+
+    def clear_changed_cells(self, pid: str) -> None:
+        with self._connect(immediate=True) as conn:
+            conn.execute("DELETE FROM changed_cells WHERE project_id = ?", (pid,))
+
+    def get_changed_cells(self, pid: str) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT step_number, op, column_name, row_number, row_key, value_before, value_after"
+                " FROM changed_cells WHERE project_id = ? ORDER BY step_number, row_number, column_name", (pid,)
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def append_analysis(self, pid: str, analysis_record: Dict[str, Any]) -> None:
         now = datetime.now(timezone.utc).isoformat()

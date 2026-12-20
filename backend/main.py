@@ -6,6 +6,7 @@ SciPy/statsmodels testing, p-value adjustment, Python/R codegen,
 ReportLab PDF / python-docx DOCX exports with temp-file cleanup, SQLite persistence, and secure AI proxy.
 """
 from __future__ import annotations
+import csv
 import io
 import json
 import os
@@ -17,6 +18,7 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 from contextvars import ContextVar
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
@@ -38,7 +40,7 @@ from .stats_engine import (
     adjust_pvalues, recommend_statistical_test,
 )
 from .checklist import build_cleaning_checklist, preview_numbers
-from .data_engine import cross_check_frame, preview_cross_check
+from .data_engine import cross_check_frame, diff_frames, preview_cross_check
 from .codegen_engine import generate_python_script, generate_r_script
 from .report_engine import generate_pdf_report, generate_docx_report
 from .database import StudioDatabase
@@ -320,7 +322,7 @@ def update_overrides(project_id: str, payload: OverridesPayload):
 
 
 @app.post("/api/projects/{project_id}/import")
-async def upload_dataset(project_id: str, file: UploadFile = File(...), sheet_name: Optional[str] = Form(None)):
+async def upload_dataset(project_id: str, background: BackgroundTasks, file: UploadFile = File(...), sheet_name: Optional[str] = Form(None)):
     proj = DB.get_project(project_id)
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found.")
@@ -330,21 +332,59 @@ async def upload_dataset(project_id: str, file: UploadFile = File(...), sheet_na
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     DB.save_raw_dataset(project_id, meta["filename"], df.to_csv(index=False), selected_sheet=meta.get("selected_sheet"))
+    DB.clear_changed_cells(project_id)
+    DB.clear_overview_cache(project_id)
+    background.add_task(_warm_overview, project_id)
     return {"meta": meta, "profile": profile_dataset(df), "quality": assess_data_quality(df)}
 
 
-@app.get("/api/projects/{project_id}/overview")
-def project_overview(project_id: str):
+_RAW_QUALITY_CACHE: Dict[str, Any] = {}
+
+
+def _pipeline_signature(steps: List[Dict[str, Any]]) -> str:
+    import hashlib
+    return hashlib.sha1(json.dumps(steps, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def _warm_overview(project_id: str) -> None:
+    """Build and store the overview payload in the background after a change.
+
+    The first screen after an import or a cleaning step should not pay for the
+    analysis, and on a slow instance that cost is tens of seconds.
+    """
+    try:
+        proj = DB.get_project(project_id)
+        if not proj or not proj["raw_csv"]:
+            return
+        signature = _pipeline_signature(proj["cleaning_steps"])
+        cached_hash, cached_json = DB.get_overview_cache(project_id)
+        if cached_hash == signature and cached_json:
+            return
+        _load_and_cache_overview(project_id, signature)
+    except Exception:
+        pass
+
+
+def _load_and_cache_overview(project_id: str, signature: str) -> Optional[Dict[str, Any]]:
     proj, df, log = _load_working_df(project_id)
     quality = assess_data_quality(df)
     raw_quality = quality
     if proj["cleaning_steps"] and proj["raw_csv"]:
-        try:
-            raw_df = pd.read_csv(io.StringIO(proj["raw_csv"]))
-            raw_quality = assess_data_quality(raw_df)
-        except Exception:
-            raw_quality = quality
-    return {
+        import hashlib
+        raw_key = hashlib.sha1(proj["raw_csv"].encode("utf-8")).hexdigest()
+        cached_raw = _RAW_QUALITY_CACHE.get(raw_key)
+        if cached_raw is not None:
+            raw_quality = cached_raw
+        else:
+            try:
+                raw_df = pd.read_csv(io.StringIO(proj["raw_csv"]))
+                raw_quality = assess_data_quality(raw_df)
+            except Exception:
+                raw_quality = quality
+            if len(_RAW_QUALITY_CACHE) > 16:
+                _RAW_QUALITY_CACHE.clear()
+            _RAW_QUALITY_CACHE[raw_key] = raw_quality
+    payload = {
         "project": {
             "id": proj["id"], "name": proj["name"], "description": proj["description"],
             "raw_filename": proj["raw_filename"], "analysis_count": len(proj["analyses"]),
@@ -357,6 +397,33 @@ def project_overview(project_id: str):
         "missing": analyze_missing_data(df),
         "cleaning_log": log,
     }
+    try:
+        DB.set_overview_cache(project_id, signature, json.dumps(jsonable_encoder(payload), default=str))
+    except Exception:
+        pass
+    return payload
+
+
+@app.get("/api/projects/{project_id}/overview")
+def project_overview(project_id: str):
+    # Opening a project is the most repeated call in the app. The whole payload is
+    # derived from (raw data + cleaning steps), so keep it and only recompute when
+    # the pipeline actually changes. Apply, undo, reset and import invalidate it and
+    # warm it again in the background.
+    proj_row = DB.get_project(project_id)
+    if not proj_row:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    signature = _pipeline_signature(proj_row["cleaning_steps"])
+    cached_hash, cached_json = DB.get_overview_cache(project_id)
+    if cached_hash == signature and cached_json:
+        try:
+            return json.loads(cached_json)
+        except ValueError:
+            pass
+    payload = _load_and_cache_overview(project_id, signature)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="Project or dataset not found.")
+    return payload
 
 
 @app.get("/api/projects/{project_id}/rows")
@@ -562,6 +629,61 @@ def range_preview(project_id: str, payload: RangePreviewPayload):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.get("/api/projects/{project_id}/export/changes.csv")
+def export_changed_cells(project_id: str):
+    """Every cell a cleaning step altered: step, operation, column, row, before and after."""
+    proj = DB.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    records = DB.get_changed_cells(project_id)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["step", "operation", "column", "row", "row_key", "value_before", "value_after"])
+    for r in records:
+        writer.writerow([r["step_number"], r["op"], r["column_name"], r["row_number"],
+                         r["row_key"], r["value_before"], r["value_after"]])
+    return StreamingResponse(
+        io.BytesIO(buf.getvalue().encode("utf-8")),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="changed_cells.csv"'},
+    )
+
+
+@app.get("/api/projects/{project_id}/export/quality.csv")
+def export_quality_report(project_id: str):
+    """The quality score, its dimension breakdown and every finding, on its own."""
+    proj, df, log = _load_working_df(project_id)
+    quality = assess_data_quality(df)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["section", "item", "dimension", "severity", "count", "location", "detail"])
+    writer.writerow(["summary", "quality score", "", "", quality["score"], "whole dataset", quality["grade"]])
+    writer.writerow(["summary", "rows", "", "", len(df), "whole dataset", ""])
+    writer.writerow(["summary", "columns", "", "", len(df.columns), "whole dataset", ""])
+    writer.writerow(["summary", "cleaning steps applied", "", "", len(log), "whole dataset", ""])
+    for name, penalty in quality["formula_breakdown"].items():
+        if name == "base":
+            continue
+        dimension = name.replace("_penalty", "")
+        writer.writerow(["breakdown", f"{dimension} penalty", dimension, "", abs(penalty),
+                         "whole dataset", "points deducted from 100"])
+    for issue in quality["issues"]:
+        writer.writerow(["finding", issue["issue_type"], issue["issue_type"].split()[0].lower(),
+                         issue.get("severity", ""), issue.get("affected_count", ""), issue.get("column", ""),
+                         issue.get("recommended_action", "")])
+    missing = df.isna().sum()
+    for col in df.columns:
+        blanks = int(missing[col])
+        if blanks:
+            writer.writerow(["missing", "blank cells", "completeness", "MEDIUM", blanks, str(col),
+                             f"{blanks / max(len(df), 1) * 100:.2f}% of rows"])
+    return StreamingResponse(
+        io.BytesIO(buf.getvalue().encode("utf-8")),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="quality_report.csv"'},
+    )
+
+
 @app.get("/api/projects/{project_id}/export/csv")
 def export_clean_csv(project_id: str):
     proj, df, _ = _load_working_df(project_id)
@@ -573,22 +695,31 @@ def export_clean_csv(project_id: str):
 
 
 @app.post("/api/projects/{project_id}/clean")
-def add_cleaning_step(project_id: str, step: CleaningStepPayload):
+def add_cleaning_step(project_id: str, step: CleaningStepPayload, background: BackgroundTasks):
     proj = DB.get_project(project_id)
     if not proj or not proj["raw_csv"]:
         raise HTTPException(status_code=404, detail="Project or dataset not found.")
-    steps = proj["cleaning_steps"] + [step.model_dump()]
+    previous_steps = list(proj["cleaning_steps"])
+    steps = previous_steps + [step.model_dump()]
     raw_df = pd.read_csv(io.StringIO(proj["raw_csv"]))
     try:
         working_df, log = run_pipeline(raw_df, steps)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    try:
+        previous_df, _ = run_pipeline(raw_df, previous_steps)
+    except ValueError:
+        previous_df = raw_df
+    changed = diff_frames(previous_df, working_df, len(steps), step.op)
+    DB.add_changed_cells(project_id, changed)
     DB.update_pipeline(project_id, steps)
+    DB.clear_overview_cache(project_id)
+    background.add_task(_warm_overview, project_id)
     return {"cleaning_log": log, "n_rows": len(working_df), "n_cols": len(working_df.columns)}
 
 
 @app.post("/api/projects/{project_id}/clean/undo")
-def undo_cleaning_step(project_id: str):
+def undo_cleaning_step(project_id: str, background: BackgroundTasks):
     proj = DB.get_project(project_id)
     if not proj or not proj["raw_csv"]:
         raise HTTPException(status_code=404, detail="Project or dataset not found.")
@@ -598,17 +729,23 @@ def undo_cleaning_step(project_id: str):
     removed = steps.pop()
     raw_df = pd.read_csv(io.StringIO(proj["raw_csv"]))
     working_df, log = run_pipeline(raw_df, steps)
+    DB.delete_changed_cells_from(project_id, len(steps) + 1)
     DB.update_pipeline(project_id, steps)
+    DB.clear_overview_cache(project_id)
+    background.add_task(_warm_overview, project_id)
     return {"removed_step": removed, "cleaning_log": log, "n_rows": len(working_df), "n_cols": len(working_df.columns)}
 
 
 @app.post("/api/projects/{project_id}/clean/reset")
-def reset_cleaning_pipeline(project_id: str):
+def reset_cleaning_pipeline(project_id: str, background: BackgroundTasks):
     proj = DB.get_project(project_id)
     if not proj or not proj["raw_csv"]:
         raise HTTPException(status_code=404, detail="Project or dataset not found.")
     raw_df = pd.read_csv(io.StringIO(proj["raw_csv"]))
     DB.update_pipeline(project_id, [])
+    DB.clear_changed_cells(project_id)
+    DB.clear_overview_cache(project_id)
+    background.add_task(_warm_overview, project_id)
     return {"cleaning_log": [], "n_rows": len(raw_df), "n_cols": len(raw_df.columns)}
 
 

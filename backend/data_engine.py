@@ -514,8 +514,10 @@ def assess_data_quality(df: pd.DataFrame) -> Dict[str, Any]:
                     })
         else:
             non_null_str = s.dropna().astype(str)
+            # One strip pass, reused by both checks below
+            stripped = non_null_str.str.strip()
             # Whitespace check
-            ws_cnt = int((non_null_str != non_null_str.str.strip()).sum())
+            ws_cnt = int((non_null_str != stripped).sum())
             if ws_cnt > 0:
                 consistency_issues += 1
                 issues.append({
@@ -527,8 +529,8 @@ def assess_data_quality(df: pd.DataFrame) -> Dict[str, Any]:
                 })
             # Case inconsistency check
             if 2 <= non_null_str.nunique() <= 30:
-                norm_unique = non_null_str.str.strip().str.lower().nunique()
-                raw_unique = non_null_str.str.strip().nunique()
+                norm_unique = stripped.str.lower().nunique()
+                raw_unique = stripped.nunique()
                 if norm_unique < raw_unique:
                     consistency_issues += 1
                     issues.append({
@@ -1408,3 +1410,85 @@ def run_pipeline(raw_df: pd.DataFrame, steps: List[Dict[str, Any]]) -> Tuple[pd.
         working, affected = apply_cleaning_step(working, step)
         log.append({"step_number": idx + 1, **step, "affected": affected, "rows_after": len(working), "cols_after": len(working.columns)})
     return working, log
+
+
+def _cell_text(value: Any) -> str:
+    """Stable text form of a cell so before/after compare as the user sees them."""
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def diff_frames(old_df: pd.DataFrame, new_df: pd.DataFrame, step_number: int, op: str,
+                key_column: Optional[str] = None, max_records: int = 200000) -> List[Dict[str, Any]]:
+    """Every cell one cleaning step changed: step, op, column, row, row_key, before, after.
+
+    Row identity is the key column (the first column by default) when row counts differ,
+    and the row position when they match, so a dedupe or a delete is reported as row
+    added/removed rather than as a wall of shifted cells.
+    """
+    records: List[Dict[str, Any]] = []
+    key = key_column if key_column in old_df.columns else (str(old_df.columns[0]) if len(old_df.columns) else None)
+
+    def push(column, row_no, row_key, before, after):
+        if len(records) >= max_records:
+            return
+        records.append({
+            "step_number": int(step_number), "op": str(op), "column": str(column),
+            "row": int(row_no), "row_key": "" if row_key is None else str(row_key),
+            "before": _cell_text(before), "after": _cell_text(after),
+        })
+
+    if len(old_df) == len(new_df):
+        shared = [c for c in new_df.columns if c in old_df.columns]
+        added_cols = [c for c in new_df.columns if c not in old_df.columns]
+        for col in added_cols:
+            keys = new_df[key].tolist() if key else [None] * len(new_df)
+            for i, y in enumerate(new_df[col].astype(object).tolist()):
+                if _cell_text(y) != "":
+                    push(col, i + 1, keys[i], "", y)
+        for col in shared:
+            a = old_df[col].astype(object).tolist()
+            b = new_df[col].astype(object).tolist()
+            keys = new_df[key].tolist() if key else [None] * len(b)
+            for i, (x, y) in enumerate(zip(a, b)):
+                if _cell_text(x) != _cell_text(y):
+                    push(col, i + 1, keys[i], x, y)
+        return records
+
+    old_rows = {}
+    for i, k in enumerate(old_df[key].tolist() if key else []):
+        old_rows.setdefault(_cell_text(k), []).append(i)
+    new_rows = {}
+    for i, k in enumerate(new_df[key].tolist() if key else []):
+        new_rows.setdefault(_cell_text(k), []).append(i)
+    shared = [c for c in new_df.columns if c in old_df.columns]
+    for k, positions in old_rows.items():
+        for j, old_pos in enumerate(positions):
+            new_positions = new_rows.get(k, [])
+            if j >= len(new_positions):
+                push("(row)", old_pos + 1, k, "present", "removed")
+                continue
+            new_pos = new_positions[j]
+            for col in shared:
+                x = old_df[col].iat[old_pos]
+                y = new_df[col].iat[new_pos]
+                if _cell_text(x) != _cell_text(y):
+                    push(col, new_pos + 1, k, x, y)
+    added_cols = [c for c in new_df.columns if c not in old_df.columns]
+    for k, positions in new_rows.items():
+        for j, new_pos in enumerate(positions):
+            if j >= len(old_rows.get(k, [])):
+                push("(row)", new_pos + 1, k, "added", "present")
+    for col in added_cols:
+        for new_pos, y in enumerate(new_df[col].astype(object).tolist()):
+            if _cell_text(y) != "":
+                push(col, new_pos + 1, new_df[key].iat[new_pos] if key else None, "", y)
+    return records
