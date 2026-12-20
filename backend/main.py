@@ -36,6 +36,7 @@ from .stats_engine import (
     epi_2x2_measures, diagnostic_2x2, roc_analysis, kaplan_meier, cox_ph_regression,
     adjust_pvalues, recommend_statistical_test,
 )
+from .checklist import build_cleaning_checklist, preview_numbers
 from .codegen_engine import generate_python_script, generate_r_script
 from .report_engine import generate_pdf_report, generate_docx_report
 from .database import StudioDatabase
@@ -365,6 +366,31 @@ def standardization_suggestions(project_id: str, column: Optional[str] = None, m
         if rep["groups"] or rep["multi_value_labels"]:
             reports.append(rep)
     return {"columns": reports, "note": "Nothing is merged until you accept a group."}
+
+
+@app.get("/api/projects/{project_id}/numbers/preview")
+def numbers_preview(project_id: str):
+    """Columns that hold numbers as text, and what converting them would do."""
+    proj, df, _ = _load_working_df(project_id)
+    return {"columns": preview_numbers(df),
+            "note": "Nothing is converted until you press the button for that column."}
+
+
+@app.get("/api/projects/{project_id}/cleaning-checklist")
+def cleaning_checklist(project_id: str):
+    """The twelve ordered cleaning steps, diagnosed against this project.
+
+    Read-only: it never adds a cleaning step. Every count comes from the
+    current working dataset, so it works on any file the user loads.
+    """
+    proj, df, _ = _load_working_df(project_id)
+    raw_df = None
+    if proj.get("raw_csv"):
+        try:
+            raw_df = pd.read_csv(io.StringIO(proj["raw_csv"]))
+        except Exception:
+            raw_df = None
+    return build_cleaning_checklist(df, raw_df, proj)
 
 
 @app.get("/api/projects/{project_id}/values")

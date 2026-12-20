@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   Activity, AlertTriangle, BarChart3, Bot, CheckCircle2, Code2,
-  Database, Download, FileSpreadsheet, FileText, FolderPlus, Layers, Menu,
+  Database, Download, FileSpreadsheet, FileText, FolderPlus, Layers, ListChecks, Menu,
   RefreshCw, ShieldCheck, Sparkles, Trash2, Undo2, Upload, Wifi, WifiOff, X,
 } from "lucide-react";
 import { api } from "./lib/api.js";
@@ -16,6 +16,7 @@ import { BarCountChart, CorrelationHeatmap, HistogramChart, ScatterPlot } from "
 const TABS = [
   { id: "import", label: "Import", icon: Upload },
   { id: "overview", label: "Inspect & Quality", icon: Database },
+  { id: "steps", label: "Cleaning Steps", icon: ListChecks },
   { id: "clean", label: "Clean Pipeline", icon: Layers },
   { id: "missing", label: "Missing Data", icon: AlertTriangle },
   { id: "eda", label: "EDA & Plots", icon: BarChart3 },
@@ -297,6 +298,8 @@ export default function App() {
   const [rangeSuggestions, setRangeSuggestions] = useState([]);
   const [rangeRules, setRangeRules] = useState([]);
   const [rangePreview, setRangePreview] = useState(null);
+  const [checklist, setChecklist] = useState(null);
+  const [numbersPreview, setNumbersPreview] = useState(null);
 
   const notify = (text, type = "info") => {
     setStatusMsg({ type, text });
@@ -374,6 +377,11 @@ export default function App() {
     return categorical?.name || numericCols[0] || (info[0]?.name ?? "");
   }, [profile, numericCols]);
 
+
+  useEffect(() => {
+    if (activeTab === "steps" && backendOnline && activeId) loadChecklist();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, activeId, backendOnline, steps.length]);
 
   useEffect(() => {
     if (cols.length && !cleanCol) setCleanCol(cols[0]);
@@ -823,6 +831,58 @@ export default function App() {
     }
   }
 
+  async function loadChecklist() {
+    if (!backendOnline || !activeId) return;
+    setBusy(true);
+    try {
+      const res = await api.getCleaningChecklist(activeId);
+      setChecklist(res);
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function goToStep(control) {
+    if (!control || !control.tab) return;
+    if (control.tab === "clean") setCleanTool(control.tool || "standard");
+    if (control.tab === "stats" && control.test) setTestType(control.test);
+    setActiveTab(control.tab);
+    setNavOpen(false);
+  }
+
+  async function handleLoadNumbers() {
+    if (!backendOnline || !activeId) return notify("This needs the connected backend and a project.", "error");
+    setBusy(true);
+    try {
+      const res = await api.getNumbersPreview(activeId);
+      setNumbersPreview(res.columns || []);
+      if (!(res.columns || []).length) notify("Every number column is already stored as a number.", "info");
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleConvertNumbers(item) {
+    const step = { op: "cast_type", column: item.column, params: { target_type: "numeric", strip_currency: true } };
+    setBusy(true);
+    try {
+      const res = await api.addCleaningStep(activeId, step);
+      await refreshBackendOverview(activeId);
+      const applied = res.cleaning_log?.[res.cleaning_log.length - 1]?.affected ?? 0;
+      notify(`Converted "${item.column}": ${applied} cell(s) are now real numbers.`, "success");
+      const again = await api.getNumbersPreview(activeId);
+      setNumbersPreview(again.columns || []);
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleUndoStep() {
     if (!steps.length) return;
     setBusy(true);
@@ -1175,6 +1235,85 @@ export default function App() {
           )}
 
           {/* STAGE 2: INSPECT & QUALITY */}
+          {activeTab === "steps" && (
+            <div className="space-y-4">
+              <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <h2 className="text-lg font-semibold text-slate-900">Cleaning Steps</h2>
+                    <p className="text-xs text-slate-500 max-w-3xl">
+                      The order that stops you redoing work. Each step checks the file loaded right now, shows the real count, and
+                      takes you to the control that fixes it. Nothing on this page changes your data.
+                    </p>
+                  </div>
+                  <button onClick={loadChecklist} disabled={busy || !backendOnline || !activeId} className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-lg text-xs">
+                    Re-check this file
+                  </button>
+                </div>
+                {!activeId && <p className="text-sm text-slate-500 mt-3">Import a dataset to see the checklist for your file.</p>}
+                {checklist && (
+                  <div className="flex flex-wrap gap-2 mt-3 text-xs">
+                    <span className="px-2 py-1 rounded bg-slate-100 text-slate-700">{checklist.n_rows.toLocaleString()} rows</span>
+                    <span className="px-2 py-1 rounded bg-slate-100 text-slate-700">{checklist.n_cols} columns</span>
+                    <span className={`px-2 py-1 rounded ${checklist.problems_found ? "bg-amber-100 text-amber-900" : "bg-emerald-100 text-emerald-800"}`}>
+                      {checklist.problems_found ? `${checklist.problems_found} step(s) need attention` : "No problems found"}
+                    </span>
+                    {checklist.manual_steps > 0 && <span className="px-2 py-1 rounded bg-slate-100 text-slate-600">{checklist.manual_steps} manual step</span>}
+                    <span className="px-2 py-1 rounded bg-slate-100 text-slate-600">{checklist.n_steps_applied} cleaning step(s) applied so far</span>
+                  </div>
+                )}
+              </div>
+
+              {checklist && checklist.steps.map((s) => (
+                <div key={s.id} className={`bg-white rounded-xl border p-4 shadow-sm ${s.status === "problem" ? "border-amber-300" : "border-slate-200"}`}>
+                  <div className="flex items-start gap-3">
+                    <span className={`w-7 h-7 shrink-0 rounded-full flex items-center justify-center text-xs font-semibold ${s.status === "problem" ? "bg-amber-100 text-amber-900" : s.status === "clear" ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-600"}`}>
+                      {s.number}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="font-semibold text-slate-900">{s.title}</h3>
+                        <span className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${s.status === "problem" ? "bg-amber-100 text-amber-900" : s.status === "clear" ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-600"}`}>
+                          {s.status === "problem" ? "Found in this file" : s.status === "clear" ? "Not found" : s.status === "manual" ? "Manual check" : "Reference"}
+                        </span>
+                      </div>
+                      <p className="text-sm text-slate-700 mt-1">{s.summary}</p>
+                      {s.details && s.details.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 mt-2">
+                          {s.details.slice(0, 8).map((d, i) => (
+                            <span key={i} className="text-[11px] bg-slate-50 border border-slate-200 rounded px-1.5 py-0.5 font-mono text-slate-700">
+                              {d.text ? d.text : `${d.label}: ${d.count}`}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div className="grid md:grid-cols-2 gap-3 mt-3 text-xs">
+                        <p><span className="font-semibold text-slate-800">What the problem is: </span><span className="text-slate-600">{s.problem}</span></p>
+                        <p><span className="font-semibold text-slate-800">Why it comes at this point: </span><span className="text-slate-600">{s.why_order}</span></p>
+                      </div>
+                      <div className="mt-3 flex flex-wrap items-center gap-2">
+                        {s.control && s.control.tab ? (
+                          <button onClick={() => goToStep(s.control)} className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-medium">
+                            Go to {s.control.label}
+                          </button>
+                        ) : (
+                          <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">Manual step</span>
+                        )}
+                        {s.control && s.control.name && <span className="text-[11px] text-slate-500">{s.control.name}</span>}
+                      </div>
+                      {s.manual && s.manual_help && (
+                        <ul className="mt-2 text-xs text-slate-600 list-disc pl-5 space-y-1">
+                          {s.manual_help.map((line, i) => <li key={i}>{line}</li>)}
+                        </ul>
+                      )}
+                      {s.status !== "problem" && s.if_clear && <p className="mt-2 text-xs text-emerald-700">{s.if_clear}</p>}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
           {activeTab === "overview" && profile && (
             <div className="space-y-6">
               <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
@@ -1278,6 +1417,7 @@ export default function App() {
                   { id: "labels", label: "Custom label mapping" },
                   { id: "dates", label: "Date parser" },
                   { id: "ranges", label: "Range rules" },
+                  { id: "numbers", label: "Numbers as text" },
                 ].map((t) => (
                   <button
                     key={t.id}
@@ -1612,6 +1752,50 @@ export default function App() {
                         </div>
                       )}
                     </div>
+                  )}
+                </div>
+              )}
+
+              {cleanTool === "numbers" && (
+                <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                  <div>
+                    <h3 className="font-semibold text-slate-900">Numbers stored as text</h3>
+                    <p className="text-xs text-slate-500">
+                      A currency sign, a thousands separator or one stray word keeps a whole column as text, so means, charts and
+                      tests skip it. This finds those columns and converts only the ones you pick.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button onClick={handleLoadNumbers} disabled={busy || !backendOnline} className="px-3 py-2 bg-slate-800 hover:bg-slate-900 disabled:opacity-40 text-white rounded-lg text-xs font-medium">
+                      Find numbers stored as text
+                    </button>
+                    <span className="text-xs text-slate-500">Nothing is converted until you press the button for that column.</span>
+                  </div>
+                  {numbersPreview && (
+                    numbersPreview.length === 0 ? (
+                      <p className="text-sm text-emerald-700">Every number column is already stored as a number.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {numbersPreview.map((n) => (
+                          <div key={n.column} className="border border-slate-200 rounded-lg p-3 flex flex-wrap items-center justify-between gap-3">
+                            <div className="text-xs min-w-0">
+                              <p className="font-mono font-semibold text-slate-900">{n.column}</p>
+                              <p className="text-slate-600">
+                                {n.cells} non-empty cell(s) &middot; {n.convertible} become numbers
+                                {n.blank_after ? ` \u00b7 ${n.blank_after} stay blank (not a number)` : ""}
+                                {n.currency_or_separator_cells ? ` \u00b7 ${n.currency_or_separator_cells} with a currency sign or separator` : ""}
+                              </p>
+                              <p className="text-slate-400 font-mono truncate">
+                                {n.samples.map((s) => `${s.before} -> ${s.after}`).join("   ")}
+                              </p>
+                            </div>
+                            <button onClick={() => handleConvertNumbers(n)} disabled={busy} className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white rounded text-xs font-medium">
+                              Convert {n.column}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )
                   )}
                 </div>
               )}
