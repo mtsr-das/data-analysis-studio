@@ -138,6 +138,34 @@ export const api = {
     });
     return r.json();
   },
+  async getColumnValues(id, column, limit = 300) {
+    const r = await req(`/api/projects/${id}/values?column=${encodeURIComponent(column)}&limit=${limit}`);
+    return r.json();
+  },
+  async previewLabelMapping(id, column, mapping, ignore_case = false) {
+    const r = await req(`/api/projects/${id}/label-mapping/preview`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ column, mapping, ignore_case }),
+    });
+    return r.json();
+  },
+  async getDatePreview(id, column) {
+    const r = await req(`/api/projects/${id}/dates/preview?column=${encodeURIComponent(column)}`);
+    return r.json();
+  },
+  async getRangeSuggestions(id) {
+    const r = await req(`/api/projects/${id}/range/suggestions`);
+    return r.json();
+  },
+  async previewRangeRules(id, rules) {
+    const r = await req(`/api/projects/${id}/range/preview`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rules }),
+    });
+    return r.json();
+  },
   reportUrl(id, fmt) {
     return `${BASE}/api/projects/${id}/report/${fmt}`;
   },
