@@ -284,6 +284,19 @@ export default function App() {
   // Label standardisation proposals
   const [labelReport, setLabelReport] = useState(null);
   const [labelAccepted, setLabelAccepted] = useState([]);
+  const [cleanTool, setCleanTool] = useState("standard");
+  const [mapCol, setMapCol] = useState("");
+  const [mapValues, setMapValues] = useState(null);
+  const [mapPairs, setMapPairs] = useState("");
+  const [mapIgnoreCase, setMapIgnoreCase] = useState(false);
+  const [dateCol, setDateCol] = useState("");
+  const [dateReport, setDateReport] = useState(null);
+  const [dateDash, setDateDash] = useState("flag");
+  const [dateSlash, setDateSlash] = useState("flag");
+  const [dateNewCol, setDateNewCol] = useState("");
+  const [rangeSuggestions, setRangeSuggestions] = useState([]);
+  const [rangeRules, setRangeRules] = useState([]);
+  const [rangePreview, setRangePreview] = useState(null);
 
   const notify = (text, type = "info") => {
     setStatusMsg({ type, text });
@@ -338,6 +351,20 @@ export default function App() {
       .map((c) => c.name);
     return [...new Set([...declared, ...numericLike])];
   }, [profile, workingRows]);
+
+  const labelCols = useMemo(
+    () => (profile?.columns || []).filter((c) => !["continuous", "discrete", "datetime", "empty"].includes(c.variable_type)).map((c) => c.name),
+    [profile]
+  );
+  const dateOutcome = useMemo(() => {
+    if (!dateReport) return null;
+    const total = dateReport.n_non_null || 0;
+    const unparsed = (dateReport.unparsed || []).reduce((sum, u) => sum + u.count, 0);
+    const ambDash = dateReport.ambiguous?.num_dash || 0;
+    const ambSlash = dateReport.ambiguous?.num_slash || 0;
+    const stillFlagged = (dateDash === "flag" ? ambDash : 0) + (dateSlash === "flag" ? ambSlash : 0);
+    return { total, parsed: total - unparsed - stillFlagged, stillFlagged, unparsed, ambDash, ambSlash };
+  }, [dateReport, dateDash, dateSlash]);
 
   const defaultEdaCol = useMemo(() => {
     const info = profile?.columns || [];
@@ -588,6 +615,207 @@ export default function App() {
       setLabelReport(null);
       setLabelAccepted([]);
       notify(`Merged ${Object.keys(mapping).length} label(s). The quality score and charts update below.`, "success");
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function parseMappingPairs(text) {
+    const pairs = [];
+    String(text || "")
+      .split("\n")
+      .forEach((line) => {
+        const cut = line.indexOf("=");
+        if (cut < 0) return;
+        const left = line.slice(0, cut).trim();
+        const right = line.slice(cut + 1).trim();
+        if (left) pairs.push([left, right]);
+      });
+    return pairs;
+  }
+
+  const mapPreview = useMemo(() => {
+    if (!mapValues) return null;
+    const buckets = new Map();
+    mapValues.values.forEach((v) => {
+      const key = mapIgnoreCase ? v.value.trim().toLowerCase() : v.value;
+      buckets.set(key, (buckets.get(key) || 0) + v.count);
+    });
+    const pairs = parseMappingPairs(mapPairs);
+    const rows = [];
+    const unmatched = [];
+    const seen = new Set();
+    let changed = 0;
+    pairs.forEach(([left, right]) => {
+      const key = mapIgnoreCase ? left.trim().toLowerCase() : left;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const count = buckets.get(key) || 0;
+      if (!count) unmatched.push(left);
+      if (right !== left) changed += count;
+      rows.push({ left, right, rows: count });
+    });
+    return { rows, unmatched, changed, pairs: pairs.length };
+  }, [mapValues, mapPairs, mapIgnoreCase]);
+
+  async function handleLoadColumnValues() {
+    if (!backendOnline || !activeId) return notify("The value list needs the connected backend and a project.", "error");
+    if (!mapCol) return notify("Choose a column first.", "error");
+    setBusy(true);
+    try {
+      const res = await api.getColumnValues(activeId, mapCol);
+      setMapValues(res);
+      notify(
+        `${res.n_distinct} distinct value(s) in "${res.column}"${res.missing ? `, ${res.missing} empty` : ""}. Nothing has changed yet.`,
+        "info"
+      );
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleApplyMapping() {
+    if (!backendOnline || !activeId) return notify("Applying a mapping needs the connected backend.", "error");
+    if (!mapPreview || !mapPreview.pairs) return notify("Write at least one pair, like CC = Credit Card.", "error");
+    const mapping = {};
+    mapPreview.rows.forEach((r) => {
+      mapping[r.left] = r.right;
+    });
+    const step = { op: "label_mapping", column: mapCol, params: { mapping, ignore_case: mapIgnoreCase } };
+    setBusy(true);
+    try {
+      const res = await api.addCleaningStep(activeId, step);
+      await refreshBackendOverview(activeId);
+      const applied = res.cleaning_log?.[res.cleaning_log.length - 1]?.affected ?? 0;
+      notify(`Applied custom label mapping: ${applied} row(s) changed, ${Object.keys(mapping).length} pair(s).`, "success");
+      setMapValues(null);
+      setMapPairs("");
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAnalyseDates() {
+    if (!backendOnline || !activeId) return notify("The date preview needs the connected backend and a project.", "error");
+    if (!dateCol) return notify("Choose a column first.", "error");
+    setBusy(true);
+    try {
+      const res = await api.getDatePreview(activeId, dateCol);
+      setDateReport(res);
+      setDateNewCol(res.defaults?.new_column || `${dateCol}_parsed`);
+      setDateDash(res.suggested_resolutions?.num_dash || "flag");
+      setDateSlash(res.suggested_resolutions?.num_slash || "flag");
+      notify(`${res.formats.length} format(s) found in "${res.column}". ${res.ambiguous.total} ambiguous value(s). Nothing written yet.`, "info");
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleApplyDates() {
+    if (!backendOnline || !activeId) return notify("Parsing dates needs the connected backend.", "error");
+    if (!dateReport) return notify("Analyse the column first so you can see what will be written.", "error");
+    const newCol = (dateNewCol || `${dateCol}_parsed`).trim();
+    const step = {
+      op: "parse_dates",
+      column: dateCol,
+      params: {
+        resolutions: { num_dash: dateDash, num_slash: dateSlash },
+        new_column: newCol,
+        flag_column: newCol === `${dateCol}_parsed` ? `${dateCol}_flag` : `${newCol}_flag`,
+      },
+    };
+    setBusy(true);
+    try {
+      const res = await api.addCleaningStep(activeId, step);
+      await refreshBackendOverview(activeId);
+      const applied = res.cleaning_log?.[res.cleaning_log.length - 1]?.affected ?? 0;
+      notify(`Parsed ${applied} row(s) into "${newCol}". Ambiguous rows follow your choice.`, "success");
+      setDateReport(null);
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleLoadRangeSuggestions() {
+    if (!backendOnline || !activeId) return notify("Range suggestions need the connected backend and a project.", "error");
+    setBusy(true);
+    try {
+      const res = await api.getRangeSuggestions(activeId);
+      setRangeSuggestions(res.suggestions || []);
+      if (!(res.suggestions || []).length) notify("No numeric column with an obvious range was found. Add a rule by hand.", "info");
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function addRangeRule(suggestion) {
+    setRangeRules((prev) => [
+      ...prev.filter((r) => r.column !== suggestion.column),
+      { column: suggestion.column, min: suggestion.min ?? "", max: suggestion.max ?? "", action: "flag" },
+    ]);
+    setRangePreview(null);
+  }
+
+  function updateRangeRule(index, patch) {
+    setRangeRules((prev) => prev.map((r, i) => (i === index ? { ...r, ...patch } : r)));
+    setRangePreview(null);
+  }
+
+  function removeRangeRule(index) {
+    setRangeRules((prev) => prev.filter((_, i) => i !== index));
+    setRangePreview(null);
+  }
+
+  async function handlePreviewRanges() {
+    if (!backendOnline || !activeId) return notify("The range preview needs the connected backend.", "error");
+    if (!rangeRules.length) return notify("Add at least one rule first.", "error");
+    const rules = rangeRules.map((r) => ({
+      column: r.column,
+      min: r.min === "" || r.min === null ? null : Number(r.min),
+      max: r.max === "" || r.max === null ? null : Number(r.max),
+      action: r.action,
+    }));
+    setBusy(true);
+    try {
+      const res = await api.previewRangeRules(activeId, rules);
+      setRangePreview(res);
+      notify(`${res.cells_out_of_range} cell(s) outside the range, ${res.rows_deleted} row(s) would be deleted. Nothing applied yet.`, "info");
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleApplyRanges() {
+    if (!backendOnline || !activeId) return notify("Range rules need the connected backend.", "error");
+    if (!rangePreview) return notify("Preview the counts first so you can see what will change.", "error");
+    const rules = rangeRules.map((r) => ({
+      column: r.column,
+      min: r.min === "" || r.min === null ? null : Number(r.min),
+      max: r.max === "" || r.max === null ? null : Number(r.max),
+      action: r.action,
+    }));
+    const step = { op: "range_rules", column: null, params: { rules } };
+    setBusy(true);
+    try {
+      const res = await api.addCleaningStep(activeId, step);
+      await refreshBackendOverview(activeId);
+      const applied = res.cleaning_log?.[res.cleaning_log.length - 1]?.affected ?? 0;
+      notify(`Applied ${rules.length} range rule(s): ${applied} row(s) affected.`, "success");
+      setRangePreview(null);
     } catch (err) {
       notify(err.message, "error");
     } finally {
@@ -1044,6 +1272,23 @@ export default function App() {
           {/* STAGE 3: CLEANING PIPELINE */}
           {activeTab === "clean" && profile && (
             <div className="space-y-5">
+              <div className="flex flex-wrap gap-2">
+                {[
+                  { id: "standard", label: "Standard steps" },
+                  { id: "labels", label: "Custom label mapping" },
+                  { id: "dates", label: "Date parser" },
+                  { id: "ranges", label: "Range rules" },
+                ].map((t) => (
+                  <button
+                    key={t.id}
+                    onClick={() => setCleanTool(t.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border ${cleanTool === t.id ? "bg-slate-900 text-white border-slate-900" : "bg-white text-slate-700 border-slate-300 hover:border-slate-400"}`}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+              {cleanTool === "standard" && (
               <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
                 <h3 className="font-semibold text-slate-900">Add Reproducible Cleaning Step</h3>
                 <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
@@ -1137,17 +1382,346 @@ export default function App() {
                   <button onClick={handleAddCleaningStep} disabled={busy} className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium">
                     Apply Step
                   </button>
-                  <button onClick={handleUndoStep} disabled={busy || !steps.length} className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-lg text-sm">
-                    <Undo2 className="w-4 h-4" /> Undo Last
-                  </button>
-                  <button onClick={handleResetPipeline} disabled={busy || !steps.length} className="inline-flex items-center gap-1.5 px-3 py-2 bg-red-50 hover:bg-red-100 text-red-700 disabled:opacity-40 rounded-lg text-sm">
-                    <RefreshCw className="w-4 h-4" /> Reset to Raw
-                  </button>
                 </div>
               </div>
 
+              )}
+              {cleanTool === "labels" && (
+                <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                  <div>
+                    <h3 className="font-semibold text-slate-900">Custom label mapping</h3>
+                    <p className="text-xs text-slate-500">
+                      Write your own pairs, one per line, left = right. List the column first to see every value and its count.
+                      Nothing is written until you press Apply.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+                    <div>
+                      <label className="text-xs text-slate-500">Column</label>
+                      <select
+                        value={mapCol || labelCols[0] || ""}
+                        onChange={(e) => {
+                          setMapCol(e.target.value);
+                          setMapValues(null);
+                        }}
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                      >
+                        {labelCols.map((c) => (
+                          <option key={c} value={c}>{c}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <button onClick={handleLoadColumnValues} disabled={busy || !backendOnline} className="px-3 py-2 bg-slate-800 hover:bg-slate-900 disabled:opacity-40 text-white rounded-lg text-xs font-medium">
+                      List values and counts
+                    </button>
+                    <label className="flex items-center gap-2 text-xs text-slate-600">
+                      <input type="checkbox" checked={mapIgnoreCase} onChange={(e) => setMapIgnoreCase(e.target.checked)} />
+                      Ignore case and surrounding spaces when matching
+                    </label>
+                  </div>
+                  {mapValues && (
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                      <div className="border border-slate-200 rounded-lg overflow-hidden">
+                        <div className="max-h-64 overflow-y-auto">
+                          <table className="w-full text-xs">
+                            <thead className="bg-slate-50 text-slate-600 sticky top-0">
+                              <tr>
+                                <th className="p-2 text-left">Value</th>
+                                <th className="p-2 text-right">Rows</th>
+                                <th className="p-2"></th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {mapValues.values.map((v, i) => (
+                                <tr key={i}>
+                                  <td className="p-2 font-mono">
+                                    {v.is_null || v.value === "" ? <span className="text-slate-400">(blank)</span> : v.value}
+                                  </td>
+                                  <td className="p-2 text-right">{v.count}</td>
+                                  <td className="p-2 text-right">
+                                    <button
+                                      onClick={() => setMapPairs((prev) => (prev ? `${prev}\n${v.value} = ` : `${v.value} = `))}
+                                      className="text-blue-600 hover:underline"
+                                    >
+                                      use
+                                    </button>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                        <p className="text-[11px] text-slate-500 p-2 border-t">
+                          {mapValues.n_distinct} distinct value(s) &middot; {mapValues.missing} empty cell(s) &middot; {mapValues.n_rows} rows
+                          {mapValues.truncated ? " · list truncated" : ""}
+                        </p>
+                      </div>
+                      <div className="space-y-2">
+                        <label className="text-xs text-slate-500">Your pairs (left = right)</label>
+                        <textarea
+                          rows={8}
+                          value={mapPairs}
+                          onChange={(e) => setMapPairs(e.target.value)}
+                          placeholder={"CC = Credit Card\nCOD = Cash on Delivery\nM-Money = Mobile Money\nCreadit Card = Credit Card"}
+                          className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm font-mono"
+                        />
+                        {mapPreview && (
+                          <div className="text-xs space-y-1">
+                            <p className="text-slate-700">
+                              <b>{mapPreview.changed}</b> row(s) will change out of {mapValues.n_rows}.
+                            </p>
+                            {mapPreview.unmatched.length > 0 && (
+                              <p className="text-amber-700">Not found in this column: {mapPreview.unmatched.join(", ")}</p>
+                            )}
+                            <div className="max-h-32 overflow-y-auto border border-slate-100 rounded">
+                              <table className="w-full text-[11px]">
+                                <tbody className="divide-y divide-slate-100">
+                                  {mapPreview.rows.map((r, i) => (
+                                    <tr key={i}>
+                                      <td className="p-1.5 font-mono">{r.left}</td>
+                                      <td className="p-1.5 text-slate-400">to</td>
+                                      <td className="p-1.5 font-mono">{r.right || "(blank)"}</td>
+                                      <td className="p-1.5 text-right">{r.rows}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        )}
+                        <button
+                          onClick={handleApplyMapping}
+                          disabled={busy || !backendOnline || !mapPreview || !mapPreview.pairs}
+                          className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white rounded-lg text-sm font-medium"
+                        >
+                          Apply mapping to {mapPreview ? mapPreview.changed : 0} row(s)
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {cleanTool === "dates" && (
+                <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                  <div>
+                    <h3 className="font-semibold text-slate-900">Date parser</h3>
+                    <p className="text-xs text-slate-500">
+                      Reads the formats actually present and shows how each one will be read. An ambiguous date is never guessed:
+                      you choose a reading, or those rows stay flagged with no date.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+                    <div>
+                      <label className="text-xs text-slate-500">Column</label>
+                      <select
+                        value={dateCol || cols[0] || ""}
+                        onChange={(e) => {
+                          setDateCol(e.target.value);
+                          setDateReport(null);
+                        }}
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                      >
+                        {cols.map((c) => (
+                          <option key={c} value={c}>{c}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <button onClick={handleAnalyseDates} disabled={busy || !backendOnline} className="px-3 py-2 bg-slate-800 hover:bg-slate-900 disabled:opacity-40 text-white rounded-lg text-xs font-medium">
+                      Analyse formats
+                    </button>
+                    <span className="text-xs text-slate-500">Nothing is written until you press Apply.</span>
+                  </div>
+                  {dateReport && (
+                    <div className="space-y-3">
+                      <div className="border border-slate-200 rounded-lg overflow-hidden">
+                        <table className="w-full text-xs">
+                          <thead className="bg-slate-50 text-slate-600">
+                            <tr>
+                              <th className="p-2 text-left">Format</th>
+                              <th className="p-2 text-right">Rows</th>
+                              <th className="p-2 text-left">Example</th>
+                              <th className="p-2 text-left">Read as</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {dateReport.formats.map((f, i) => (
+                              <tr key={i}>
+                                <td className="p-2 font-mono">{f.label}</td>
+                                <td className="p-2 text-right">{f.count}</td>
+                                <td className="p-2 font-mono text-slate-600">{f.example_raw}</td>
+                                <td className="p-2">{f.example_parsed || <span className="text-amber-700">left flagged</span>}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      {dateReport.ambiguous.total > 0 && (
+                        <div className="border border-amber-200 bg-amber-50 rounded-lg p-3 space-y-2">
+                          <p className="text-sm text-amber-900">
+                            <b>{dateReport.ambiguous.total}</b> value(s) can be read two ways and cannot be settled from the text alone
+                            ({dateReport.ambiguous.num_dash} dash, {dateReport.ambiguous.num_slash} slash, {dateReport.ambiguous.n_distinct} distinct).
+                          </p>
+                          <div className="flex flex-wrap gap-1.5 text-[11px]">
+                            {dateReport.ambiguous.values.slice(0, 12).map((a, i) => (
+                              <span key={i} className="bg-white border border-amber-200 rounded px-1.5 py-0.5 font-mono">
+                                {a.value} ({a.count})
+                              </span>
+                            ))}
+                            {dateReport.ambiguous.values.length > 12 && <span className="text-amber-800">and {dateReport.ambiguous.values.length - 12} more</span>}
+                          </div>
+                          {dateReport.ambiguous.num_dash > 0 && (
+                            <div className="text-xs text-amber-900">
+                              <span className="font-semibold">Dash dates (DD-MM vs MM-DD): </span>
+                              {[["flag", "leave flagged"], ["mdy", "read as MM-DD-YYYY"], ["dmy", "read as DD-MM-YYYY"]].map(([v, label]) => (
+                                <label key={v} className="inline-flex items-center gap-1 mr-3">
+                                  <input type="radio" name="dashres" checked={dateDash === v} onChange={() => setDateDash(v)} />
+                                  {label}
+                                </label>
+                              ))}
+                            </div>
+                          )}
+                          {dateReport.ambiguous.num_slash > 0 && (
+                            <div className="text-xs text-amber-900">
+                              <span className="font-semibold">Slash dates (DD/MM vs MM/DD): </span>
+                              {[["flag", "leave flagged"], ["dmy", "read as DD/MM/YYYY"], ["mdy", "read as MM/DD/YYYY"]].map(([v, label]) => (
+                                <label key={v} className="inline-flex items-center gap-1 mr-3">
+                                  <input type="radio" name="slashres" checked={dateSlash === v} onChange={() => setDateSlash(v)} />
+                                  {label}
+                                </label>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {dateOutcome && (
+                        <div className="text-xs text-slate-700">
+                          <p>
+                            Result: <b>{dateOutcome.parsed}</b> row(s) get a real date, <b>{dateOutcome.stillFlagged}</b> stay flagged without a date,
+                            {" "}<b>{dateOutcome.unparsed}</b> not recognised. The original text stays in &quot;{dateReport.column}&quot;.
+                          </p>
+                          <div className="flex flex-wrap items-end gap-3 mt-2">
+                            <div>
+                              <label className="text-xs text-slate-500 block">New date column</label>
+                              <input value={dateNewCol} onChange={(e) => setDateNewCol(e.target.value)} className="border border-slate-300 rounded-lg px-3 py-2 text-sm font-mono" />
+                            </div>
+                            <button onClick={handleApplyDates} disabled={busy || !backendOnline || !dateNewCol.trim()} className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white rounded-lg text-sm font-medium">
+                              Apply date parser
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {cleanTool === "ranges" && (
+                <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                  <div>
+                    <h3 className="font-semibold text-slate-900">Range rules</h3>
+                    <p className="text-xs text-slate-500">
+                      Per column, an acceptable minimum and maximum and what happens outside it. Counts are shown before anything runs.
+                      Suggested ranges are offered, never applied automatically.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button onClick={handleLoadRangeSuggestions} disabled={busy || !backendOnline} className="px-3 py-2 bg-slate-800 hover:bg-slate-900 disabled:opacity-40 text-white rounded-lg text-xs font-medium">
+                      Show suggested ranges
+                    </button>
+                  </div>
+                  {rangeSuggestions.length > 0 && (
+                    <div className="border border-slate-200 rounded-lg p-3 bg-slate-50">
+                      <p className="text-xs text-slate-600 mb-2">Suggested only. Press one to add it as a rule.</p>
+                      <div className="flex flex-wrap gap-2">
+                        {rangeSuggestions.map((s) => (
+                          <button key={s.column} onClick={() => addRangeRule(s)} className="text-xs bg-white border border-slate-300 rounded-full px-3 py-1 hover:border-blue-400">
+                            {s.column}: {s.min === null ? "no min" : s.min} to {s.max === null ? "no max" : s.max} &middot; {s.violating} outside
+                            <span className="text-blue-600"> + Add</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  <div className="space-y-2">
+                    {rangeRules.map((r, i) => (
+                      <div key={i} className="grid grid-cols-1 md:grid-cols-5 gap-2 items-center">
+                        <select value={r.column} onChange={(e) => updateRangeRule(i, { column: e.target.value })} className="border border-slate-300 rounded-lg px-2 py-1.5 text-xs">
+                          {(numericCols.includes(r.column) ? numericCols : [r.column, ...numericCols]).map((c) => (
+                            <option key={c} value={c}>{c}</option>
+                          ))}
+                        </select>
+                        <input value={r.min} onChange={(e) => updateRangeRule(i, { min: e.target.value })} placeholder="Min" className="border border-slate-300 rounded-lg px-2 py-1.5 text-xs" />
+                        <input value={r.max} onChange={(e) => updateRangeRule(i, { max: e.target.value })} placeholder="Max" className="border border-slate-300 rounded-lg px-2 py-1.5 text-xs" />
+                        <select value={r.action} onChange={(e) => updateRangeRule(i, { action: e.target.value })} className="border border-slate-300 rounded-lg px-2 py-1.5 text-xs">
+                          <option value="flag">Flag only</option>
+                          <option value="blank">Set to blank</option>
+                          <option value="delete">Delete row</option>
+                        </select>
+                        <button onClick={() => removeRangeRule(i)} className="text-xs text-red-600 hover:underline text-left">Remove</button>
+                      </div>
+                    ))}
+                    <button
+                      onClick={() => setRangeRules((prev) => [...prev, { column: numericCols[0] || cols[0], min: "", max: "", action: "flag" }])}
+                      className="text-xs text-blue-600 hover:underline"
+                    >
+                      + Add a rule by hand
+                    </button>
+                  </div>
+                  {rangePreview && (
+                    <div className="space-y-2">
+                      <div className="border border-slate-200 rounded-lg overflow-hidden">
+                        <table className="w-full text-xs">
+                          <thead className="bg-slate-50 text-slate-600">
+                            <tr>
+                              <th className="p-2 text-left">Column</th>
+                              <th className="p-2 text-right">Below min</th>
+                              <th className="p-2 text-right">Above max</th>
+                              <th className="p-2 text-left">Action</th>
+                              <th className="p-2 text-left">First example</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {rangePreview.rules.map((r, i) => (
+                              <tr key={i}>
+                                <td className="p-2 font-mono">{r.column}</td>
+                                <td className="p-2 text-right">{r.below}</td>
+                                <td className="p-2 text-right">{r.above}</td>
+                                <td className="p-2">{r.action}</td>
+                                <td className="p-2 font-mono text-slate-600">{r.samples[0] ? `row ${r.samples[0].row}: ${r.samples[0].raw}` : "-"}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      <p className="text-xs text-slate-700">
+                        <b>{rangePreview.cells_out_of_range}</b> cell(s) outside the range &middot; <b>{rangePreview.rows_deleted}</b> row(s) would be deleted &middot;
+                        {" "}<b>{rangePreview.n_after}</b> row(s) after applying.
+                      </p>
+                    </div>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    <button onClick={handlePreviewRanges} disabled={busy || !rangeRules.length} className="px-3 py-2 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-lg text-sm">
+                      Preview counts
+                    </button>
+                    <button onClick={handleApplyRanges} disabled={busy || !rangePreview} className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white rounded-lg text-sm font-medium">
+                      Apply {rangeRules.length} rule(s)
+                    </button>
+                  </div>
+                </div>
+              )}
               <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-                <h3 className="font-semibold text-slate-900 mb-3">Transformation History ({steps.length})</h3>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                  <h3 className="font-semibold text-slate-900">Transformation History ({steps.length})</h3>
+                  <div className="flex flex-wrap gap-2">
+                    <button onClick={handleUndoStep} disabled={busy || !steps.length} className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-lg text-xs">
+                      <Undo2 className="w-4 h-4" /> Undo Last
+                    </button>
+                    <button onClick={handleResetPipeline} disabled={busy || !steps.length} className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-50 hover:bg-red-100 text-red-700 disabled:opacity-40 rounded-lg text-xs">
+                      <RefreshCw className="w-4 h-4" /> Reset to Raw
+                    </button>
+                  </div>
+                </div>
                 {!steps.length ? (
                   <p className="text-sm text-slate-400">No steps applied yet. Raw upload remains untouched.</p>
                 ) : (
