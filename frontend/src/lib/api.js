@@ -207,4 +207,10 @@ export const api = {
   exportCsvUrl(id) {
     return `${BASE}/api/projects/${id}/export/csv`;
   },
+  changedCellsUrl(id) {
+    return `${BASE}/api/projects/${id}/export/changes.csv`;
+  },
+  qualityReportUrl(id) {
+    return `${BASE}/api/projects/${id}/export/quality.csv`;
+  },
 };
