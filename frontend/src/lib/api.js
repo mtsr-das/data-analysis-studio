@@ -138,6 +138,33 @@ export const api = {
     });
     return r.json();
   },
+  async previewCrossCheck(id, spec) {
+    const r = await req(`/api/projects/${id}/cross/preview`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(spec),
+    });
+    return r.json();
+  },
+  async previewRecipe(id, steps) {
+    const r = await req(`/api/projects/${id}/recipe/preview`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ steps }),
+    });
+    return r.json();
+  },
+  async applyRecipe(id, steps) {
+    const r = await req(`/api/projects/${id}/recipe/apply`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ steps }),
+    });
+    return r.json();
+  },
+  recipeUrl(id) {
+    return `${BASE}/api/projects/${id}/recipe`;
+  },
   async getCleaningChecklist(id) {
     const r = await req(`/api/projects/${id}/cleaning-checklist`);
     return r.json();
