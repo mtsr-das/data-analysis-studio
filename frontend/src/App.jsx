@@ -2655,6 +2655,16 @@ export default function App() {
                     <Download className="w-4 h-4" /> Export Offline CSV
                   </button>
                 )}
+                {activeId && (
+                  <>
+                    <a href={api.changedCellsUrl(activeId)} download className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-700 hover:bg-slate-800 text-white rounded-lg text-sm font-medium">
+                      <Download className="w-4 h-4" /> Changed cells log (CSV)
+                    </a>
+                    <a href={api.qualityReportUrl(activeId)} download className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-700 hover:bg-slate-800 text-white rounded-lg text-sm font-medium">
+                      <Download className="w-4 h-4" /> Quality report (CSV)
+                    </a>
+                  </>
+                )}
               </div>
             </div>
           )}
