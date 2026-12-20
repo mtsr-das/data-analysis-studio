@@ -138,6 +138,14 @@ export const api = {
     });
     return r.json();
   },
+  async getCleaningChecklist(id) {
+    const r = await req(`/api/projects/${id}/cleaning-checklist`);
+    return r.json();
+  },
+  async getNumbersPreview(id) {
+    const r = await req(`/api/projects/${id}/numbers/preview`);
+    return r.json();
+  },
   async getColumnValues(id, column, limit = 300) {
     const r = await req(`/api/projects/${id}/values?column=${encodeURIComponent(column)}&limit=${limit}`);
     return r.json();
