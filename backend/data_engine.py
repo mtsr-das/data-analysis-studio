@@ -448,7 +448,13 @@ def assess_data_quality(df: pd.DataFrame) -> Dict[str, Any]:
 
     for col in df.columns:
         s = df[col]
-        col_low = col.lower()
+        col_low = str(col).lower()
+        # Derived flag columns written by the cleaning steps (parse_dates and
+        # range_rules) describe a decision, they are not measurements. Auditing
+        # them would report "invalid date format" on a text flag and pull the
+        # score down for work the user just did on purpose.
+        if col_low.endswith("_flag"):
+            continue
         miss = int(s.isna().sum())
         if miss > 0:
             pct = miss / n_rows * 100
@@ -607,6 +613,8 @@ def assess_data_quality(df: pd.DataFrame) -> Dict[str, Any]:
 
     # Near-duplicate category labels (same idea, several spellings)
     for col in df.columns:
+        if str(col).lower().endswith("_flag"):
+            continue  # cleaning flags, not labels to merge
         if pd.api.types.is_numeric_dtype(df[col]):
             continue
         non_null = df[col].dropna().astype(str)
@@ -724,6 +732,341 @@ def detect_outliers(df: pd.DataFrame, column: str, method: str = "iqr", threshol
         "outliers": outliers,
         "scientific_note": "An outlier is not automatically a data error. Verify source records before excluding any observation.",
     }
+
+
+# ---------------------------------------------------------------------------
+# v2.4 cleaning tools: custom label mapping, date parsing, per-column ranges
+# ---------------------------------------------------------------------------
+
+DATE_FORMAT_SPECS: List[Dict[str, Any]] = [
+    {"name": "YYYY-MM-DD", "regex": r"^\d{4}-\d{1,2}-\d{1,2}$", "strptime": "%Y-%m-%d", "family": "ymd", "bucket": "YYYY-MM-DD"},
+    {"name": "YYYY/MM/DD", "regex": r"^\d{4}/\d{1,2}/\d{1,2}$", "strptime": "%Y/%m/%d", "family": "ymd", "bucket": "YYYY/MM/DD"},
+    {"name": "DD-Mon-YYYY", "regex": r"^\d{1,2}-[A-Za-z]{3,9}-\d{4}$", "strptime": "%d-%b-%Y", "family": "dmon", "bucket": "DD-Mon-YYYY"},
+    {"name": "MM-DD-YYYY", "regex": r"^\d{1,2}-\d{1,2}-\d{4}$", "strptime": "%m-%d-%Y", "family": "num_dash", "bucket": "MM-DD-YYYY"},
+    {"name": "DD/MM/YYYY", "regex": r"^\d{1,2}/\d{1,2}/\d{4}$", "strptime": "%d/%m/%Y", "family": "num_slash", "bucket": "DD/MM/YYYY"},
+]
+
+DATE_BUCKET_LABELS: Dict[str, str] = {
+    "YYYY-MM-DD": "YYYY-MM-DD",
+    "YYYY/MM/DD": "YYYY/MM/DD",
+    "DD-Mon-YYYY": "DD-Mon-YYYY",
+    "num_dash_mdy": "MM-DD-YYYY",
+    "num_dash_dmy": "DD-MM-YYYY",
+    "num_dash_amb": "DD-MM vs MM-DD (ambiguous)",
+    "num_slash_dmy": "DD/MM/YYYY",
+    "num_slash_mdy": "MM/DD/YYYY",
+    "num_slash_amb": "DD/MM vs MM/DD (ambiguous)",
+    "num_dash_same": "DD-MM = MM-DD (same value)",
+    "num_slash_same": "DD/MM = MM/DD (same value)",
+    "unparsed": "Not recognised",
+}
+
+DATE_BUCKET_ORDER = [
+    "YYYY-MM-DD", "YYYY/MM/DD", "DD-Mon-YYYY",
+    "num_dash_mdy", "num_dash_dmy", "num_dash_amb",
+    "num_slash_dmy", "num_slash_mdy", "num_slash_amb",
+    "num_dash_same", "num_slash_same", "unparsed",
+]
+
+
+def _classify_date(raw: Any) -> Tuple[str, Optional[Any], str]:
+    """Return (bucket, parsed date or None, note) for one raw cell.
+
+    A numeric dash or slash date whose two leading parts are both 12 or less
+    and different can mean two real dates. It is reported as ambiguous and is
+    never given an interpretation here.
+    """
+    from datetime import datetime as _dt
+
+    s = "" if raw is None else str(raw).strip()
+    if not s or s.lower() in ("nan", "nat", "none"):
+        return "empty", None, ""
+    for spec in DATE_FORMAT_SPECS:
+        if not re.match(spec["regex"], s):
+            continue
+        family = spec["family"]
+        if family in ("num_dash", "num_slash"):
+            sep = "-" if family == "num_dash" else "/"
+            parts = s.split(sep)
+            a, b = int(parts[0]), int(parts[1])
+            if a > 12:
+                order = "dmy"
+            elif b > 12:
+                order = "mdy"
+            elif a == b:
+                order = "same"
+            else:
+                return family + "_amb", None, "both parts are 12 or less"
+            fmt = ("%d" + sep + "%m" + sep + "%Y") if order == "dmy" else ("%m" + sep + "%d" + sep + "%Y")
+            try:
+                return family + "_" + order, _dt.strptime(s, fmt).date(), ""
+            except ValueError:
+                return "unparsed", None, "not a real calendar date"
+        try:
+            return spec["bucket"], _dt.strptime(s, spec["strptime"]).date(), ""
+        except ValueError:
+            return "unparsed", None, "not a real calendar date"
+    return "unparsed", None, "no known date format matches"
+
+
+def detect_date_formats(series: pd.Series, column: str) -> Dict[str, Any]:
+    """Report every distinct date format present, its examples, and the
+    ambiguous values that cannot be settled without a decision."""
+    first_row: Dict[str, int] = {}
+    values: List[str] = []
+    for pos, raw in enumerate(series.tolist(), start=1):
+        s = "" if raw is None else str(raw).strip()
+        if not s or s.lower() in ("nan", "nat", "none"):
+            continue
+        if s not in first_row:
+            first_row[s] = pos
+        values.append(s)
+    counts = pd.Series(values).value_counts() if values else pd.Series(dtype=object)
+    buckets: Dict[str, Dict[str, Any]] = {}
+    ambiguous: List[Dict[str, Any]] = []
+    unparsed: List[Dict[str, Any]] = []
+    for value, count in counts.items():
+        bucket, parsed, note = _classify_date(value)
+        if bucket == "empty":
+            continue
+        entry = buckets.get(bucket)
+        if entry is None:
+            entry = {"bucket": bucket, "count": 0, "example_raw": str(value),
+                     "example_parsed": parsed.isoformat() if parsed else None, "note": note}
+            buckets[bucket] = entry
+        entry["count"] += int(count)
+        if bucket.endswith("_amb"):
+            ambiguous.append({"value": str(value), "count": int(count), "row": first_row.get(str(value)),
+                              "family": "num_dash" if bucket.startswith("num_dash") else "num_slash"})
+        if bucket == "unparsed":
+            unparsed.append({"value": str(value), "count": int(count), "row": first_row.get(str(value))})
+    rows = []
+    for key in DATE_BUCKET_ORDER:
+        if key in buckets:
+            item = dict(buckets[key])
+            item["label"] = DATE_BUCKET_LABELS[key]
+            rows.append(item)
+    examples: List[Dict[str, Any]] = []
+    for key in DATE_BUCKET_ORDER:
+        if key in buckets and len(examples) < 8:
+            b = buckets[key]
+            examples.append({"row": first_row.get(b["example_raw"]), "raw": b["example_raw"],
+                             "format": DATE_BUCKET_LABELS[key], "parsed": b["example_parsed"]})
+    amb_dash = sum(a["count"] for a in ambiguous if a["family"] == "num_dash")
+    amb_slash = sum(a["count"] for a in ambiguous if a["family"] == "num_slash")
+    return {
+        "column": column,
+        "n_rows": int(len(series)),
+        "n_non_null": int(len(values)),
+        "formats": rows,
+        "ambiguous": {
+            "num_dash": amb_dash,
+            "num_slash": amb_slash,
+            "total": amb_dash + amb_slash,
+            "values": ambiguous[:200],
+            "n_distinct": len(ambiguous),
+        },
+        "unparsed": unparsed[:200],
+        "examples": examples,
+        "suggested_resolutions": {"num_dash": "flag", "num_slash": "flag"},
+        "defaults": {"new_column": "%s_parsed" % column, "flag_column": "%s_flag" % column},
+        "note": "Nothing is written until you apply. Ambiguous values are left flagged unless you choose a reading.",
+    }
+
+
+def parse_dates_series(series: pd.Series, formats: Optional[List[str]] = None,
+                       resolutions: Optional[Dict[str, str]] = None) -> Tuple[pd.Series, pd.Series, Dict[str, Any]]:
+    """Parse a text column into real dates, keeping every decision explicit."""
+    from datetime import datetime as _dt
+
+    resolutions = dict(resolutions or {})
+    enabled = None
+    if formats:
+        wanted = set()
+        for f in formats:
+            for key, label in DATE_BUCKET_LABELS.items():
+                if f in (key, label):
+                    wanted.add(key)
+        enabled = wanted or None
+    parsed_vals: List[Any] = []
+    flags: List[str] = []
+    summary = {"parsed": 0, "ambiguous_resolved": 0, "ambiguous_flagged": 0,
+               "unparsed": 0, "empty": 0, "per_bucket": {}}
+    for raw in series.tolist():
+        bucket, parsed, note = _classify_date(raw)
+        label = DATE_BUCKET_LABELS.get(bucket, bucket)
+        if bucket == "empty":
+            parsed_vals.append(None)
+            flags.append("")
+            summary["empty"] += 1
+            continue
+        if enabled is not None and bucket not in enabled:
+            parsed_vals.append(None)
+            flags.append("format not selected: %s" % str(raw).strip())
+            summary["unparsed"] += 1
+            continue
+        if bucket.endswith("_amb"):
+            family = "num_dash" if bucket.startswith("num_dash") else "num_slash"
+            choice = str(resolutions.get(family, "flag")).lower()
+            sep = "-" if family == "num_dash" else "/"
+            if choice in ("mdy", "dmy"):
+                fmt = ("%d" + sep + "%m" + sep + "%Y") if choice == "dmy" else ("%m" + sep + "%d" + sep + "%Y")
+                try:
+                    parsed = _dt.strptime(str(raw).strip(), fmt).date()
+                except ValueError:
+                    parsed = None
+                if parsed is None:
+                    parsed_vals.append(None)
+                    flags.append("ambiguous and not a real date: %s" % str(raw).strip())
+                    summary["ambiguous_flagged"] += 1
+                else:
+                    parsed_vals.append(parsed)
+                    flags.append("read as %s (ambiguous): %s" % ("day-first" if choice == "dmy" else "month-first", str(raw).strip()))
+                    summary["ambiguous_resolved"] += 1
+                    summary["per_bucket"][label] = summary["per_bucket"].get(label, 0) + 1
+                continue
+            parsed_vals.append(None)
+            flags.append("ambiguous, left flagged: %s" % str(raw).strip())
+            summary["ambiguous_flagged"] += 1
+            continue
+        if parsed is None:
+            parsed_vals.append(None)
+            flags.append("unparsed: %s" % str(raw).strip())
+            summary["unparsed"] += 1
+            continue
+        parsed_vals.append(parsed)
+        flags.append("")
+        summary["parsed"] += 1
+        summary["per_bucket"][label] = summary["per_bucket"].get(label, 0) + 1
+    parsed_series = pd.to_datetime(pd.Series(parsed_vals, index=series.index), errors="coerce")
+    flag_series = pd.Series(flags, index=series.index, dtype=object)
+    return parsed_series, flag_series, summary
+
+
+def _numeric_view(series: pd.Series) -> pd.Series:
+    """Numbers as the user means them: currency signs and thousands separators
+    are ignored, anything else that is not a number becomes missing."""
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(series, errors="coerce")
+    text = series.astype(str).str.replace(r"[$,]", "", regex=True).str.strip()
+    return pd.to_numeric(text, errors="coerce")
+
+
+def column_value_counts(df: pd.DataFrame, column: str, limit: int = 300) -> Dict[str, Any]:
+    if column not in df.columns:
+        raise ValueError("Column '%s' not found." % column)
+    s = df[column]
+    vc = s.astype(object).where(s.notna(), None).value_counts(dropna=False)
+    values = []
+    for value, count in vc.items():
+        values.append({"value": "" if value is None else str(value), "is_null": value is None, "count": int(count)})
+        if len(values) >= limit:
+            break
+    return {"column": column, "n_rows": int(len(df)), "n_distinct": int(vc.shape[0]),
+            "missing": int(s.isna().sum()), "values": values, "truncated": bool(vc.shape[0] > limit)}
+
+
+def preview_label_mapping(df: pd.DataFrame, column: str, mapping: Dict[str, Any],
+                          ignore_case: bool = False) -> Dict[str, Any]:
+    if column not in df.columns:
+        raise ValueError("Column '%s' not found." % column)
+    if not isinstance(mapping, dict) or not mapping:
+        raise ValueError("A custom label mapping needs at least one left = right pair.")
+
+    def key(v: Any) -> str:
+        s = str(v)
+        return s.strip().lower() if ignore_case else s
+
+    lookup = {key(k): v for k, v in mapping.items()}
+    s = df[column]
+    mask = s.notna()
+    before = s[mask].astype(str)
+    after = before.map(lambda v: lookup.get(key(v), v))
+    changed = before != after.astype(str)
+    present = set(before.map(key).unique())
+    per_key = []
+    for left, right in mapping.items():
+        rows = int((before.map(key) == key(left)).sum())
+        per_key.append({"left": str(left), "right": "" if right is None else str(right), "rows": rows,
+                        "present": key(left) in present})
+    return {
+        "column": column,
+        "ignore_case": bool(ignore_case),
+        "rows_total": int(len(df)),
+        "rows_changed": int(changed.sum()),
+        "rows_untouched": int(len(df) - int(changed.sum())),
+        "unmatched_keys": [p["left"] for p in per_key if not p["present"]],
+        "unchanged_pairs": [p["left"] for p in per_key if p["present"] and p["left"] == p["right"]],
+        "per_key": per_key,
+    }
+
+
+def suggest_range_rules(df: pd.DataFrame) -> List[Dict[str, Any]]:
+    """Range defaults for the obvious columns. Offered, never applied."""
+    out: List[Dict[str, Any]] = []
+    for col in df.columns:
+        num = _numeric_view(df[col])
+        if int(num.notna().sum()) == 0:
+            continue
+        low = str(col).lower()
+        rule: Optional[Tuple[Any, Any, str]] = None
+        if "rating" in low or "score" in low:
+            rule = (1, 5, "a rating runs 1 to 5")
+        elif "age" in low:
+            rule = (0, 125, "a human age runs 0 to 125")
+        elif "discount" in low or "percent" in low or "pct" in low:
+            rule = (0, 100, "a percentage runs 0 to 100")
+        elif "quantity" in low or "qty" in low:
+            rule = (1, 100, "more than 100 units in one retail order is implausible")
+        elif any(k in low for k in ("price", "amount", "cost", "revenue", "total", "shipping")):
+            rule = (0, None, "money cannot be negative")
+        if rule is None:
+            continue
+        lo, hi, why = rule
+        below = int((num < lo).sum()) if lo is not None else 0
+        above = int((num > hi).sum()) if hi is not None else 0
+        out.append({"column": col, "min": lo, "max": hi, "reason": why,
+                    "below": below, "above": above, "violating": below + above})
+    return out
+
+
+def preview_range_rules(df: pd.DataFrame, rules: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Count exactly what each range rule would flag, blank or delete."""
+    if not isinstance(rules, list) or not rules:
+        raise ValueError("Add at least one range rule before previewing.")
+    drop_mask = pd.Series(False, index=df.index)
+    per_rule = []
+    cells_out = 0
+    for rule in rules:
+        col = rule.get("column")
+        if col not in df.columns:
+            raise ValueError("Column '%s' not found." % (col,))
+        action = str(rule.get("action", "flag")).lower()
+        if action not in ("flag", "blank", "delete"):
+            raise ValueError("Range action must be flag, blank or delete - got '%s'." % action)
+        lo, hi = rule.get("min"), rule.get("max")
+        lo = None if lo in (None, "") else float(lo)
+        hi = None if hi in (None, "") else float(hi)
+        if lo is None and hi is None:
+            raise ValueError("The range rule for '%s' needs a minimum, a maximum, or both." % col)
+        num = _numeric_view(df[col])
+        below_mask = (num < lo) if lo is not None else pd.Series(False, index=df.index)
+        above_mask = (num > hi) if hi is not None else pd.Series(False, index=df.index)
+        mask = (below_mask | above_mask).fillna(False)
+        cells_out += int(mask.sum())
+        samples = []
+        for idx in df.index[mask][:5]:
+            samples.append({"row": int(list(df.index).index(idx) + 1), "raw": str(df.at[idx, col]),
+                            "numeric": None if pd.isna(num.loc[idx]) else float(num.loc[idx])})
+        per_rule.append({"column": col, "min": lo, "max": hi, "action": action,
+                         "below": int(below_mask.fillna(False).sum()), "above": int(above_mask.fillna(False).sum()),
+                         "violating": int(mask.sum()), "samples": samples})
+        if action == "delete":
+            drop_mask = drop_mask | mask
+    rows_deleted = int(drop_mask.sum())
+    return {"rules": per_rule, "n_rows": int(len(df)), "n_after": int(len(df) - rows_deleted),
+            "rows_deleted": rows_deleted, "cells_out_of_range": cells_out,
+            "note": "Counts are computed on the current working dataset. Nothing is changed until you apply."}
 
 
 def apply_cleaning_step(df: pd.DataFrame, step: Dict[str, Any]) -> Tuple[pd.DataFrame, int]:
@@ -893,6 +1236,79 @@ def apply_cleaning_step(df: pd.DataFrame, step: Dict[str, Any]) -> Tuple[pd.Data
         if col in out.columns:
             out = out.sort_values(by=col, ascending=bool(params.get("ascending", True)), na_position="last").reset_index(drop=True)
             affected = len(out)
+    elif op == "label_mapping":
+        if col not in out.columns:
+            raise ValueError(f"Column '{col}' not found.")
+        mapping = params.get("mapping") or {}
+        if not isinstance(mapping, dict) or not mapping:
+            raise ValueError("Custom Label Mapping needs at least one left = right pair. Nothing was changed.")
+        ignore_case = bool(params.get("ignore_case", False))
+
+        def _map_key(value: Any) -> str:
+            text = str(value)
+            return text.strip().lower() if ignore_case else text
+
+        lookup = {_map_key(k): v for k, v in mapping.items()}
+        mask = out[col].notna()
+        before = out.loc[mask, col].astype(str)
+        after = before.map(lambda v: lookup.get(_map_key(v), v))
+        affected = int((before != after.astype(str)).sum())
+        out.loc[mask, col] = after
+    elif op == "parse_dates":
+        if col not in out.columns:
+            raise ValueError(f"Column '{col}' not found.")
+        new_col = params.get("new_column") or f"{col}_parsed"
+        flag_col = params.get("flag_column") or f"{col}_flag"
+        parsed, flags, summary = parse_dates_series(
+            out[col], formats=params.get("formats"), resolutions=params.get("resolutions") or {})
+        out[new_col] = parsed
+        if bool(flags.astype(str).str.len().gt(0).any()):
+            out[flag_col] = flags
+        affected = int(summary["parsed"] + summary["ambiguous_resolved"])
+    elif op == "range_rules":
+        rules = params.get("rules") or []
+        if not isinstance(rules, list) or not rules:
+            raise ValueError("Range Rules needs at least one column rule. Nothing was changed.")
+        drop_mask = pd.Series(False, index=out.index)
+        cells = 0
+        for rule in rules:
+            rc = rule.get("column")
+            if rc not in out.columns:
+                raise ValueError(f"Column '{rc}' not found.")
+            action = str(rule.get("action", "flag")).lower()
+            if action not in ("flag", "blank", "delete"):
+                raise ValueError("Range action must be flag, blank or delete - got %r." % (action,))
+            lo = rule.get("min")
+            hi = rule.get("max")
+            lo = None if lo in (None, "") else float(lo)
+            hi = None if hi in (None, "") else float(hi)
+            if lo is None and hi is None:
+                raise ValueError(f"The range rule for '{rc}' needs a minimum, a maximum, or both.")
+            num = _numeric_view(out[rc])
+            below = (num < lo) if lo is not None else pd.Series(False, index=out.index)
+            above = (num > hi) if hi is not None else pd.Series(False, index=out.index)
+            mask = (below | above).fillna(False)
+            cells += int(mask.sum())
+            if action == "blank":
+                if pd.api.types.is_numeric_dtype(out[rc]):
+                    out[rc] = pd.to_numeric(out[rc], errors="coerce").astype(float)
+                out.loc[mask, rc] = np.nan
+            elif action == "flag":
+                labels = pd.Series("", index=out.index, dtype=object)
+                if lo is not None:
+                    labels = labels.mask(below.fillna(False), f"below {lo:g}")
+                if hi is not None:
+                    labels = labels.mask(above.fillna(False), f"above {hi:g}")
+                if bool(mask.any()):
+                    out[f"{rc}_flag"] = labels.where(mask, "")
+            else:
+                drop_mask = drop_mask | mask
+        if bool(drop_mask.any()):
+            before_rows = len(out)
+            out = out[~drop_mask].reset_index(drop=True)
+            affected = before_rows - len(out)
+        else:
+            affected = cells
     else:
         raise ValueError(f"Unknown cleaning operation: '{op}'.")
 

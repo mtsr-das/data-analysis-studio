@@ -238,6 +238,117 @@ print("Cleaned dataset: %d rows x %d columns -> cleaned_dataset.csv" % (len(df),
 # ---------------------------------------------------------------------------
 # Cleaning-step code emitters
 # ---------------------------------------------------------------------------
+def _py_parse_dates_code(col: str, params: Dict[str, Any]) -> str:
+    """Emit Python that reproduces the date parser exactly, decision for decision."""
+    from .data_engine import DATE_FORMAT_SPECS
+
+    resolutions = dict(params.get("resolutions") or {})
+    new_col = params.get("new_column") or "%s_parsed" % col
+    flag_col = params.get("flag_column") or "%s_flag" % col
+    specs = ",\n    ".join(
+        "(%r, %r, %r, %r)" % (s["bucket"], s["regex"], s["strptime"], s["family"]) for s in DATE_FORMAT_SPECS
+    )
+    tpl = '''import re as _re
+from datetime import datetime as _dt
+_specs = [
+    __SPECS__
+]
+_res = __RES__
+
+
+def _parse_date(_raw):
+    _s = "" if _raw is None else str(_raw).strip()
+    if not _s or _s.lower() in ("nan", "nat", "none"):
+        return None, ""
+    for _bucket, _rx, _fmt, _fam in _specs:
+        if not _re.match(_rx, _s):
+            continue
+        if _fam in ("num_dash", "num_slash"):
+            _sep = "-" if _fam == "num_dash" else "/"
+            _parts = _s.split(_sep)
+            _a, _b = int(_parts[0]), int(_parts[1])
+            if _a > 12:
+                _order = "dmy"
+            elif _b > 12:
+                _order = "mdy"
+            elif _a == _b:
+                _order = "same"
+            else:
+                _order = "amb"
+            if _order == "amb":
+                _choice = str(_res.get(_fam, "flag")).lower()
+                if _choice not in ("mdy", "dmy"):
+                    return None, "ambiguous, left flagged: " + _s
+                _afmt = ("%d" + _sep + "%m" + _sep + "%Y") if _choice == "dmy" else ("%m" + _sep + "%d" + _sep + "%Y")
+                try:
+                    _d = _dt.strptime(_s, _afmt).date()
+                except ValueError:
+                    return None, "ambiguous and not a real date: " + _s
+                _note = "read as day-first (ambiguous): " if _choice == "dmy" else "read as month-first (ambiguous): "
+                return _d, _note + _s
+            _fmt = ("%d" + _sep + "%m" + _sep + "%Y") if _order == "dmy" else ("%m" + _sep + "%d" + _sep + "%Y")
+        try:
+            return _dt.strptime(_s, _fmt).date(), ""
+        except ValueError:
+            return None, "unparsed: " + _s
+    return None, "unparsed: " + _s
+
+
+_parsed = [_parse_date(_v) for _v in df[__COL__].tolist()]
+df[__NEW__] = pd.to_datetime(pd.Series([_p for _p, _f in _parsed], index=df.index), errors="coerce")
+_flag_values = pd.Series([_f for _p, _f in _parsed], index=df.index, dtype=object)
+if _flag_values.astype(str).str.len().gt(0).any():
+    df[__FLAG__] = _flag_values'''
+    return (tpl.replace("__SPECS__", specs)
+               .replace("__RES__", repr(resolutions))
+               .replace("__COL__", repr(col))
+               .replace("__NEW__", repr(new_col))
+               .replace("__FLAG__", repr(flag_col)))
+
+
+def _r_parse_dates_code(col: str, params: Dict[str, Any]) -> str:
+    """Emit R that reproduces the same date decisions."""
+    resolutions = dict(params.get("resolutions") or {})
+    new_col = params.get("new_column") or "%s_parsed" % col
+    flag_col = params.get("flag_column") or "%s_flag" % col
+    q = _r_quote
+    out: List[str] = []
+    out.append('.d <- trimws(as.character(df[[%s]]))' % q(col))
+    out.append('.d[is.na(df[[%s]])] <- NA_character_' % q(col))
+    out.append('.parsed <- as.Date(rep(NA_character_, length(.d)))')
+    out.append('.flag <- rep("", length(.d))')
+    out.append('.i <- which(grepl("^\\\\d{4}-\\\\d{1,2}-\\\\d{1,2}$", .d))')
+    out.append('.parsed[.i] <- as.Date(.d[.i], format = "%Y-%m-%d")')
+    out.append('.i <- which(grepl("^\\\\d{4}/\\\\d{1,2}/\\\\d{1,2}$", .d))')
+    out.append('.parsed[.i] <- as.Date(.d[.i], format = "%Y/%m/%d")')
+    out.append('.i <- which(grepl("^\\\\d{1,2}-[A-Za-z]{3,9}-\\\\d{4}$", .d))')
+    out.append('.parsed[.i] <- as.Date(.d[.i], format = "%d-%b-%Y")')
+    for family, sep, pat in (("num_dash", "-", "^\\\\d{1,2}-\\\\d{1,2}-\\\\d{4}$"),
+                             ("num_slash", "/", "^\\\\d{1,2}/\\\\d{1,2}/\\\\d{4}$")):
+        var = "nd" if family == "num_dash" else "ns"
+        out.append('.%s <- which(grepl("%s", .d))' % (var, pat))
+        out.append('.%sa <- as.integer(sub("^(\\\\d{1,2})%s.*$", "\\\\1", .d[.%s]))' % (var, sep, var))
+        out.append('.%sb <- as.integer(sub("^\\\\d{1,2}%s(\\\\d{1,2})%s.*$", "\\\\1", .d[.%s]))' % (var, sep, sep, var))
+        out.append('.i <- .%s[.%sa > 12]; .parsed[.i] <- as.Date(.d[.i], format = "%%d%s%%m%s%%Y")' % (var, var, sep, sep))
+        out.append('.i <- .%s[.%sb > 12]; .parsed[.i] <- as.Date(.d[.i], format = "%%m%s%%d%s%%Y")' % (var, var, sep, sep))
+        out.append('.i <- .%s[.%sa == .%sb]; .parsed[.i] <- as.Date(.d[.i], format = "%%m%s%%d%s%%Y")' % (var, var, var, sep, sep))
+        out.append('.i <- .%s[.%sa <= 12 & .%sb <= 12 & .%sa != .%sb]' % (var, var, var, var, var))
+        choice = str(resolutions.get(family, "flag")).lower()
+        if choice == "dmy":
+            out.append('.parsed[.i] <- as.Date(.d[.i], format = "%%d%s%%m%s%%Y")' % (sep, sep))
+            out.append('.flag[.i] <- paste0("read as day-first (ambiguous): ", .d[.i])')
+        elif choice == "mdy":
+            out.append('.parsed[.i] <- as.Date(.d[.i], format = "%%m%s%%d%s%%Y")' % (sep, sep))
+            out.append('.flag[.i] <- paste0("read as month-first (ambiguous): ", .d[.i])')
+        else:
+            out.append('.flag[.i] <- paste0("ambiguous, left flagged: ", .d[.i])')
+    out.append('.i <- which(is.na(.parsed) & !is.na(.d) & trimws(.d) != "" & .flag == "")')
+    out.append('.flag[.i] <- paste0("unparsed: ", .d[.i])')
+    out.append('df[[%s]] <- .parsed' % q(new_col))
+    out.append('df[[%s]] <- .flag' % q(flag_col))
+    return "\n".join(out)
+
+
 def _clean_code(steps: Sequence[Dict[str, Any]], language: str = "python") -> str:
     """Emit reproducible cleaning code for each step (python or r)."""
     lines: List[str] = []
@@ -337,6 +448,53 @@ def _clean_code(steps: Sequence[Dict[str, Any]], language: str = "python") -> st
             elif op == "sort":
                 lines.append("df = df.sort_values(by=%r, ascending=%r, na_position='last').reset_index(drop=True)"
                              % (col, bool(params.get("ascending", True))))
+            elif op == "label_mapping":
+                mapping = params.get("mapping") or {}
+                if mapping:
+                    if params.get("ignore_case"):
+                        lines.append(
+                            "_map = {str(k).strip().lower(): v for k, v in %r.items()}\n_m = df[%r].notna()\ndf.loc[_m, %r] = df.loc[_m, %r].astype(str).map(lambda v: _map.get(v.strip().lower(), v))"
+                            % (mapping, col, col, col)
+                        )
+                    else:
+                        lines.append(
+                            "_map = %r\n_m = df[%r].notna()\ndf.loc[_m, %r] = df.loc[_m, %r].astype(str).map(lambda v: _map.get(v, v))"
+                            % (mapping, col, col, col)
+                        )
+            elif op == "parse_dates":
+                lines.append(_py_parse_dates_code(col, params))
+            elif op == "range_rules":
+                rules = params.get("rules") or []
+                drop_terms = []
+                for ridx, rule in enumerate(rules, start=1):
+                    rc = rule.get("column")
+                    lo, hi = rule.get("min"), rule.get("max")
+                    action = str(rule.get("action", "flag")).lower()
+                    num = "_num%d" % ridx
+                    mask = "_mask%d" % ridx
+                    lines.append("if not pd.api.types.is_numeric_dtype(df[%r]):\n    %s = pd.to_numeric(df[%r].astype(str).str.replace(r'[$,]', '', regex=True), errors='coerce')\nelse:\n    %s = df[%r]"
+                                 % (rc, num, rc, num, rc))
+                    conds = []
+                    if lo is not None:
+                        conds.append("%s < %r" % (num, float(lo)))
+                    if hi is not None:
+                        conds.append("%s > %r" % (num, float(hi)))
+                    lines.append("%s = (%s).fillna(False)" % (mask, " | ".join("(%s)" % c for c in conds)))
+                    if action == "blank":
+                        lines.append("if pd.api.types.is_numeric_dtype(df[%r]):\n    df[%r] = pd.to_numeric(df[%r], errors='coerce').astype(float)\ndf.loc[%s, %r] = np.nan"
+                                     % (rc, rc, rc, mask, rc))
+                    elif action == "flag":
+                        lines.append("_flag%d = pd.Series('', index=df.index, dtype=object)" % ridx)
+                        if lo is not None:
+                            lines.append("_flag%d[%s & (%s < %r)] = 'below %s'" % (ridx, mask, num, float(lo), ("%g" % float(lo))))
+                        if hi is not None:
+                            lines.append("_flag%d[%s & (%s > %r)] = 'above %s'" % (ridx, mask, num, float(hi), ("%g" % float(hi))))
+                        lines.append("if %s.any():\n    df[%r] = _flag%d" % (mask, "%s_flag" % rc, ridx))
+                    else:
+                        drop_terms.append(mask)
+                if drop_terms:
+                    lines.append("_drop = %s" % " | ".join(drop_terms))
+                    lines.append("df = df[~_drop.fillna(False)].reset_index(drop=True)")
             else:
                 raise ValueError("Unsupported cleaning operation '%s' in code generation." % op)
         else:  # R
@@ -399,6 +557,47 @@ def _clean_code(steps: Sequence[Dict[str, Any]], language: str = "python") -> st
                     lines.append('df[["%s"]] <- as.numeric(df[["%s"]])' % (col, col))
             elif op == "sort":
                 lines.append('df <- df[order(df[["%s"]]), , drop = FALSE]' % col)
+            elif op == "label_mapping":
+                mapping = params.get("mapping") or {}
+                if mapping:
+                    if params.get("ignore_case"):
+                        pairs = ", ".join('%r = %r' % (str(k).strip().lower(), v) for k, v in mapping.items())
+                        lines.append('_map <- c(%s)\n_m <- tolower(trimws(as.character(df[["%s"]])))\n_hit <- _m %%in%% names(_map)\ndf[["%s"]][_hit] <- unname(_map[_m[_hit]])' % (pairs, col, col))
+                    else:
+                        pairs = ", ".join('%r = %r' % (k, v) for k, v in mapping.items())
+                        lines.append('_map <- c(%s)\n_hit <- df[["%s"]] %%in%% names(_map)\ndf[["%s"]][_hit] <- unname(_map[df[["%s"]][_hit]])' % (pairs, col, col, col))
+            elif op == "parse_dates":
+                lines.append(_r_parse_dates_code(col, params))
+            elif op == "range_rules":
+                rules = params.get("rules") or []
+                drop_terms = []
+                for ridx, rule in enumerate(rules, start=1):
+                    rc = rule.get("column")
+                    lo, hi = rule.get("min"), rule.get("max")
+                    action = str(rule.get("action", "flag")).lower()
+                    num = "_num%d" % ridx
+                    mask = "_mask%d" % ridx
+                    lines.append('%s <- suppressWarnings(as.numeric(gsub("[$,]", "", as.character(df[["%s"]]))))' % (num, rc))
+                    conds = []
+                    if lo is not None:
+                        conds.append("%s < %r" % (num, float(lo)))
+                    if hi is not None:
+                        conds.append("%s > %r" % (num, float(hi)))
+                    lines.append("%s <- !is.na(%s) & (%s)" % (mask, num, " | ".join(conds)))
+                    if action == "blank":
+                        lines.append('df[["%s"]][%s] <- NA' % (rc, mask))
+                    elif action == "flag":
+                        lines.append('_flag%d <- rep("", nrow(df))' % ridx)
+                        if lo is not None:
+                            lines.append('_flag%d[%s & (%s < %r)] <- "below %s"' % (ridx, mask, num, float(lo), ("%g" % float(lo))))
+                        if hi is not None:
+                            lines.append('_flag%d[%s & (%s > %r)] <- "above %s"' % (ridx, mask, num, float(hi), ("%g" % float(hi))))
+                        lines.append('df[["%s_flag"]] <- _flag%d' % (rc, ridx))
+                    else:
+                        drop_terms.append(mask)
+                if drop_terms:
+                    lines.append("_drop <- %s" % " | ".join(drop_terms))
+                    lines.append("df <- df[!_drop, , drop = FALSE]")
             else:
                 raise ValueError("Unsupported cleaning operation '%s' in R code generation." % op)
     return "\n".join(lines) if lines else ("# No cleaning steps were applied." if language == "python" else "# No cleaning steps were applied.")
@@ -886,7 +1085,7 @@ def generate_python_script(dataset_name: str, steps: Optional[Sequence[Dict[str,
         sheet_literal=repr(sheet_name),
         n_steps=len(steps),
         n_analyses=len(analyses),
-        steps_json=json.dumps(steps, indent=4, default=str),
+        steps_json=repr(steps),
         script_name=script_name,
     )
     body = [header, PY_CLEAN_BLOCK.format(clean_code=_clean_code(steps, "python"))]

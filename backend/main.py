@@ -23,6 +23,8 @@ from pydantic import BaseModel
 from .data_engine import (
     MAX_UPLOAD_BYTES, import_dataset, list_excel_sheets, profile_dataset,
     assess_data_quality, detect_outliers, detect_dominant_values, run_pipeline,
+    column_value_counts, detect_date_formats, preview_label_mapping,
+    preview_range_rules, suggest_range_rules,
 )
 from .labels import suggest_label_merges, build_mapping
 from .missing_data import analyze_missing_data, mice_impute, mice_impute_detailed
@@ -210,6 +212,16 @@ class CleaningStepPayload(BaseModel):
     params: Dict[str, Any] = {}
 
 
+class LabelMappingPreviewPayload(BaseModel):
+    column: str
+    mapping: Dict[str, Any] = {}
+    ignore_case: bool = False
+
+
+class RangePreviewPayload(BaseModel):
+    rules: List[Dict[str, Any]] = []
+
+
 class TestPayload(BaseModel):
     test_type: str
     params: Dict[str, Any] = {}
@@ -353,6 +365,55 @@ def standardization_suggestions(project_id: str, column: Optional[str] = None, m
         if rep["groups"] or rep["multi_value_labels"]:
             reports.append(rep)
     return {"columns": reports, "note": "Nothing is merged until you accept a group."}
+
+
+@app.get("/api/projects/{project_id}/values")
+def column_values(project_id: str, column: str, limit: int = 300):
+    """Every distinct value in one column with its row count. Read-only."""
+    proj, df, _ = _load_working_df(project_id)
+    try:
+        return column_value_counts(df, column, limit=max(1, min(limit, 2000)))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/projects/{project_id}/label-mapping/preview")
+def label_mapping_preview(project_id: str, payload: LabelMappingPreviewPayload):
+    """Row count a custom mapping would change, before anything is written."""
+    proj, df, _ = _load_working_df(project_id)
+    try:
+        return preview_label_mapping(df, payload.column, payload.mapping, bool(payload.ignore_case))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/projects/{project_id}/dates/preview")
+def date_preview(project_id: str, column: str):
+    """How each date format present would be read, and what stays ambiguous."""
+    proj, df, _ = _load_working_df(project_id)
+    if column not in df.columns:
+        raise HTTPException(status_code=400, detail="Column '%s' not found." % column)
+    return detect_date_formats(df[column], column)
+
+
+@app.get("/api/projects/{project_id}/range/suggestions")
+def range_suggestions(project_id: str):
+    """Range defaults for the obvious columns. Offered, never applied."""
+    proj, df, _ = _load_working_df(project_id)
+    return {
+        "suggestions": suggest_range_rules(df),
+        "note": "Suggestions only. Nothing changes until you add a rule and press Apply.",
+    }
+
+
+@app.post("/api/projects/{project_id}/range/preview")
+def range_preview(project_id: str, payload: RangePreviewPayload):
+    """Exact counts each range rule would flag, blank or delete."""
+    proj, df, _ = _load_working_df(project_id)
+    try:
+        return preview_range_rules(df, payload.rules)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/projects/{project_id}/export/csv")
